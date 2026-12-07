@@ -14,8 +14,8 @@ authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-vaelx-audit"
 
 [workspace.dependencies]
-vaelx-audit-core = { path = "audit-core", version = "0.0.0-alpha.0" }
-vaelx-audit = { path = "audit", version = "0.0.0-alpha.0" }
+vaelx-audit-core = { path = "audit-core", version = "0.0.0-alpha.1" }
+vaelx-audit = { path = "audit", version = "0.0.0-alpha.1" }
 
 neotales-retry = "0.0.0-alpha.2"
 neotales-dbapi = "0.0.0-alpha.3"

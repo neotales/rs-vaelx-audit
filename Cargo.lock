@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-audit"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-audit-core"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-audit-sink-dbapi"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "neotales-dbapi",

@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-audit"
 description = "Configurable multi-sink audit pipeline with OTEL correlation, hostname enrichment, hash-chaining, and jittered batch retry"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

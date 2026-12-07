@@ -6,7 +6,7 @@ Multi-sink audit logging for Rust with `OpenTelemetry` trace correlation, partia
 
 By [x0craft](https://github.com/x0craft).
 
-<!-- badges added after 0.0.0-alpha.0 publish -->
+[![CI](https://github.com/neotales/rs-vaelx-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-vaelx-audit/actions/workflows/ci.yml) [![Crates.io](https://img.shields.io/crates/v/vaelx-audit.svg)](https://crates.io/crates/vaelx-audit) [![docs.rs](https://docs.rs/vaelx-audit/badge.svg)](https://docs.rs/vaelx-audit)
 
 ## Crates
 
