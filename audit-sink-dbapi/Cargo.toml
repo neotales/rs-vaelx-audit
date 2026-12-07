@@ -1,0 +1,56 @@
+[package]
+name = "vaelx-audit-sink-dbapi"
+description = "Database AuditSink and AuditQueryStore over neotales-dbapi (SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, libSQL)"
+version = "0.0.0-alpha.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["audit", "dbapi", "sqlite", "postgres", "clickhouse"]
+categories = ["asynchronous", "database"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+sqlite = ["dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite"]
+postgres = ["dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres"]
+mysql = ["dep:neotales-dbapi-mysql", "dep:neotales-migration-mysql"]
+mariadb = ["dep:neotales-dbapi-mariadb", "dep:neotales-migration-mariadb"]
+mssql = ["dep:neotales-dbapi-mssql", "dep:neotales-migration-mssql"]
+clickhouse = ["dep:neotales-dbapi-clickhouse", "dep:neotales-migration-clickhouse"]
+libsql = ["dep:neotales-dbapi-libsql", "dep:neotales-migration-libsql"]
+all-databases = ["sqlite", "postgres", "mysql", "mariadb", "mssql", "clickhouse", "libsql"]
+
+[dependencies]
+async-trait.workspace = true
+neotales-dbapi.workspace = true
+neotales-migration.workspace = true
+neotales-dbapi-sqlite = { workspace = true, optional = true }
+neotales-migration-sqlite = { workspace = true, optional = true }
+neotales-dbapi-postgres = { workspace = true, optional = true }
+neotales-migration-postgres = { workspace = true, optional = true }
+neotales-dbapi-mysql = { workspace = true, optional = true }
+neotales-migration-mysql = { workspace = true, optional = true }
+neotales-dbapi-mariadb = { workspace = true, optional = true }
+neotales-migration-mariadb = { workspace = true, optional = true }
+neotales-dbapi-mssql = { workspace = true, optional = true }
+neotales-migration-mssql = { workspace = true, optional = true }
+neotales-dbapi-clickhouse = { workspace = true, optional = true }
+neotales-migration-clickhouse = { workspace = true, optional = true }
+neotales-dbapi-libsql = { workspace = true, optional = true }
+neotales-migration-libsql = { workspace = true, optional = true }
+serde_json.workspace = true
+time.workspace = true
+uuid.workspace = true
+vaelx-audit-core.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
+vaelx-audit.workspace = true
+
+[lints]
+workspace = true

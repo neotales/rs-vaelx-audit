@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+  "audit-core",
+  "audit",
+  "audit-sink-dbapi",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-vaelx-audit"
+
+[workspace.dependencies]
+vaelx-audit-core = { path = "audit-core", version = "0.0.0-alpha.0" }
+vaelx-audit = { path = "audit", version = "0.0.0-alpha.0" }
+
+neotales-retry = "0.0.0-alpha.2"
+neotales-dbapi = "0.0.0-alpha.3"
+neotales-dbapi-sqlite = "0.0.0-alpha.3"
+neotales-dbapi-postgres = "0.0.0-alpha.3"
+neotales-dbapi-mysql = "0.0.0-alpha.3"
+neotales-dbapi-mariadb = "0.0.0-alpha.3"
+neotales-dbapi-mssql = "0.0.0-alpha.3"
+neotales-dbapi-clickhouse = "0.0.0-alpha.3"
+neotales-dbapi-libsql = "0.0.0-alpha.3"
+neotales-migration = "0.0.0-alpha.3"
+neotales-migration-sqlite = "0.0.0-alpha.3"
+neotales-migration-postgres = "0.0.0-alpha.3"
+neotales-migration-mysql = "0.0.0-alpha.3"
+neotales-migration-mariadb = "0.0.0-alpha.3"
+neotales-migration-mssql = "0.0.0-alpha.3"
+neotales-migration-clickhouse = "0.0.0-alpha.3"
+neotales-migration-libsql = "0.0.0-alpha.3"
+
+async-trait = "0.1"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde-well-known"] }
+tokio = { version = "1.47", features = ["rt", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
