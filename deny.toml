@@ -18,6 +18,11 @@ ignore = [
   # (behind postgres, mysql, mariadb, and clickhouse features in vaelx-audit-sink-dbapi);
   # delete when neotales-dbapi-tls migrates to rustls-pki-types::pem::PemObject.
   { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is a transitive dependency of neotales-dbapi-tls and neotales-dbapi-clickhouse 0.0.0-alpha.3; delete when neotales-dbapi-tls migrates to rustls-pki-types" },
+  # chrono / chrono-tz / paste are pulled transitively by optional neotales-dbapi-clickhouse / neotales-dbapi-libsql 0.0.0-alpha.3
+  # (neotales-klickhouse / neotales-libsql forks). Delete when upstream rs-db replaces chrono-tz and paste.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is required transitively by neotales-klickhouse and neotales-libsql 0.0.0-alpha.3 behind optional clickhouse/libsql features; delete when rs-db upgrades" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is required transitively by neotales-klickhouse 0.0.0-alpha.3 behind the optional clickhouse feature; delete when rs-db upgrades" },
+  { id = "RUSTSEC-2024-0436", reason = "paste is required transitively by neotales-klickhouse and neotales-libsql 0.0.0-alpha.3 behind optional clickhouse/libsql features; delete when rs-db replaces paste with pastey" },
 ]
 
 [licenses]
