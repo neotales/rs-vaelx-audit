@@ -14,26 +14,26 @@ authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-vaelx-audit"
 
 [workspace.dependencies]
-vaelx-audit-core = { path = "audit-core", version = "0.0.0-alpha.1" }
-vaelx-audit = { path = "audit", version = "0.0.0-alpha.1" }
+vaelx-audit-core = { path = "audit-core", version = "0.0.0-alpha.2" }
+vaelx-audit = { path = "audit", version = "0.0.0-alpha.2" }
 
 neotales-retry = "0.0.0-alpha.2"
-neotales-dbapi = "0.0.0-alpha.3"
-neotales-dbapi-sqlite = "0.0.0-alpha.3"
-neotales-dbapi-postgres = "0.0.0-alpha.3"
-neotales-dbapi-mysql = "0.0.0-alpha.3"
-neotales-dbapi-mariadb = "0.0.0-alpha.3"
-neotales-dbapi-mssql = "0.0.0-alpha.3"
-neotales-dbapi-clickhouse = "0.0.0-alpha.3"
-neotales-dbapi-libsql = "0.0.0-alpha.3"
-neotales-migration = "0.0.0-alpha.3"
-neotales-migration-sqlite = "0.0.0-alpha.3"
-neotales-migration-postgres = "0.0.0-alpha.3"
-neotales-migration-mysql = "0.0.0-alpha.3"
-neotales-migration-mariadb = "0.0.0-alpha.3"
-neotales-migration-mssql = "0.0.0-alpha.3"
-neotales-migration-clickhouse = "0.0.0-alpha.3"
-neotales-migration-libsql = "0.0.0-alpha.3"
+neotales-dbapi = "0.0.0-alpha.4"
+neotales-dbapi-sqlite = "0.0.0-alpha.4"
+neotales-dbapi-postgres = "0.0.0-alpha.4"
+neotales-dbapi-mysql = "0.0.0-alpha.4"
+neotales-dbapi-mariadb = "0.0.0-alpha.4"
+neotales-dbapi-mssql = "0.0.0-alpha.4"
+neotales-dbapi-clickhouse = "0.0.0-alpha.4"
+neotales-dbapi-libsql = "0.0.0-alpha.4"
+neotales-migration = "0.0.0-alpha.4"
+neotales-migration-sqlite = "0.0.0-alpha.4"
+neotales-migration-postgres = "0.0.0-alpha.4"
+neotales-migration-mysql = "0.0.0-alpha.4"
+neotales-migration-mariadb = "0.0.0-alpha.4"
+neotales-migration-mssql = "0.0.0-alpha.4"
+neotales-migration-clickhouse = "0.0.0-alpha.4"
+neotales-migration-libsql = "0.0.0-alpha.4"
 
 async-trait = "0.1"
 hex = "0.4"
