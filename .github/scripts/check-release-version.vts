@@ -1,0 +1,56 @@
+// Compare TAG env var against all workspace crate manifest versions.
+
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+import { parseToml, type TomlTable } from "./toml.vts";
+
+function asTable(value: unknown): TomlTable | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as TomlTable)
+    : null;
+}
+
+const tag = process.env.TAG ?? "";
+if (!tag) {
+  console.error("TAG environment variable is required");
+  process.exit(1);
+}
+
+const manifests: ReadonlyArray<readonly [string, string]> = [
+  ["vaelx-audit-core", "audit-core/Cargo.toml"],
+  ["vaelx-audit", "audit/Cargo.toml"],
+  ["vaelx-audit-sink-dbapi", "audit-sink-dbapi/Cargo.toml"],
+];
+
+const versions: Record<string, string> = {};
+const distinct = new Set<string>();
+
+for (const [name, manifestPath] of manifests) {
+  const doc = parseToml(readTextFile(manifestPath));
+  const pkg = asTable(doc.package);
+  if (!pkg) {
+    console.error(`${manifestPath} has no [package] table`);
+    process.exit(1);
+  }
+  const version = pkg.version;
+  if (typeof version !== "string") {
+    console.error(`${manifestPath} [package] version is not a literal string`);
+    process.exit(1);
+  }
+  versions[name] = version;
+  distinct.add(version);
+}
+
+if (distinct.size !== 1) {
+  console.error(`crates carry different versions: ${JSON.stringify(versions)}`);
+  process.exit(1);
+}
+
+const [crateVersion] = [...distinct];
+const expected = `v${crateVersion}`;
+if (tag !== expected) {
+  console.error(`tag ${tag} does not match ${expected}`);
+  process.exit(1);
+}
+
+console.log(`verified tag ${tag} matches all ${manifests.length} crate manifests`);

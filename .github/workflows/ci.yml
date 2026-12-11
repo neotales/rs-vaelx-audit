@@ -62,29 +62,10 @@ jobs:
         with:
           cache-key: msrv
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Check the declared minimum Rust version
-        run: |
-          cargo metadata --no-deps --format-version 1 > metadata.json
-          python3 - <<'PY'
-          import json
-          import sys
-
-          with open("metadata.json", encoding="utf-8") as handle:
-              packages = json.load(handle)["packages"]
-
-          if not packages:
-              sys.exit("cargo metadata listed no packages")
-
-          failed = False
-          for package in packages:
-              declared = package.get("rust_version") or ""
-              print(f"{package['name']}: rust-version {declared or '<unset>'}")
-              if declared != "1.100":
-                  failed = True
-
-          if failed:
-              sys.exit("every crate must declare rust-version = \"1.100\"")
-          PY
+        run: vjs .github/scripts/check-msrv.vts
 
       - name: Verify MSRV compilation
         run: cargo check --workspace --all-targets --all-features

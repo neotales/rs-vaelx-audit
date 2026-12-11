@@ -1,0 +1,47 @@
+// Verify every workspace package declares rust-version = "1.100".
+
+import { execSync } from "vael:exec";
+import process from "node:process";
+
+interface MetadataPackage {
+  readonly name?: unknown;
+  readonly rust_version?: unknown;
+}
+
+interface CargoMetadata {
+  readonly packages?: unknown;
+}
+
+const EXPECTED_RUST_VERSION = "1.100";
+
+const result = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+  stdout: "piped",
+  stderr: "inherit",
+});
+if (!result.success) {
+  console.error("cargo metadata failed");
+  process.exit(1);
+}
+
+const metadata = JSON.parse(result.text()) as CargoMetadata;
+const packages = metadata.packages;
+if (!Array.isArray(packages) || packages.length === 0) {
+  console.error("cargo metadata listed no packages");
+  process.exit(1);
+}
+
+let failed = false;
+for (const entry of packages) {
+  const pkg = entry as MetadataPackage;
+  const name = typeof pkg.name === "string" ? pkg.name : "<unknown>";
+  const declared = typeof pkg.rust_version === "string" ? pkg.rust_version : "";
+  console.log(`${name}: rust-version ${declared || "<unset>"}`);
+  if (declared !== EXPECTED_RUST_VERSION) {
+    failed = true;
+  }
+}
+
+if (failed) {
+  console.error(`every crate must declare rust-version = "${EXPECTED_RUST_VERSION}"`);
+  process.exit(1);
+}

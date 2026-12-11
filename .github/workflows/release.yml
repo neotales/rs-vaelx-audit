@@ -51,42 +51,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Compare the tag with all crate manifests
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-          import tomllib
-
-          manifests = {
-              "vaelx-audit-core": "audit-core/Cargo.toml",
-              "vaelx-audit": "audit/Cargo.toml",
-              "vaelx-audit-sink-dbapi": "audit-sink-dbapi/Cargo.toml",
-          }
-
-          versions = {}
-          for name, path in manifests.items():
-              with open(path, "rb") as handle:
-                  package = tomllib.load(handle).get("package")
-              if not isinstance(package, dict):
-                  sys.exit(f"{path} has no [package] table")
-              version = package.get("version")
-              if not isinstance(version, str):
-                  sys.exit(f"{path} [package] version is not a literal string")
-              versions[name] = version
-
-          tag = os.environ["TAG"]
-          distinct = set(versions.values())
-          if len(distinct) != 1:
-              sys.exit(f"crates carry different versions: {versions}")
-
-          expected = f"v{distinct.pop()}"
-          if tag != expected:
-              sys.exit(f"tag {tag} does not match {expected}")
-          PY
+        run: vjs .github/scripts/check-release-version.vts
 
   publish:
     name: publish to crates.io
@@ -104,6 +74,8 @@ jobs:
         with:
           cache-key: release-publish
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Exchange the OIDC token for a crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -115,12 +87,7 @@ jobs:
           set -euo pipefail
 
           version_of() {
-            python3 - "$1" <<'PY'
-          import sys
-          import tomllib
-          with open(sys.argv[1], "rb") as handle:
-              print(tomllib.load(handle)["package"]["version"])
-          PY
+            MANIFEST_PATH="$1" vjs .github/scripts/crate-version.vts
           }
 
           registry_has() {

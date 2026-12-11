@@ -1,0 +1,29 @@
+// Print [package].version from the manifest specified by MANIFEST_PATH.
+
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+import { parseToml, type TomlTable } from "./toml.vts";
+
+const manifestPath = process.env.MANIFEST_PATH ?? "";
+if (!manifestPath) {
+  console.error("MANIFEST_PATH environment variable is required");
+  process.exit(1);
+}
+
+const doc = parseToml(readTextFile(manifestPath));
+const pkg =
+  typeof doc.package === "object" && doc.package !== null && !Array.isArray(doc.package)
+    ? (doc.package as TomlTable)
+    : null;
+if (!pkg) {
+  console.error(`${manifestPath} has no [package] table`);
+  process.exit(1);
+}
+
+const version = pkg.version;
+if (typeof version !== "string") {
+  console.error(`${manifestPath} [package] version is not a literal string`);
+  process.exit(1);
+}
+
+console.log(version);
