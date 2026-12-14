@@ -2,6 +2,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+const REDACTED_MARKER: &str = "[redacted]";
+
 /// Controls how `user_name` (email, handle, or display name) is persisted in audit records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UserNameMode {
@@ -75,6 +77,7 @@ impl AuditIpMode {
 
 /// Combined privacy policy applied by [`crate::AuditRecord`] helpers and audit pipelines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct PrivacyPolicy {
     /// Retention mode for `user_name` (defaults to [`UserNameMode::Masked`]).
     pub user_name_mode: UserNameMode,
@@ -91,39 +94,69 @@ impl PrivacyPolicy {
             ip_mode,
         }
     }
+
+    /// Overrides the `user_name` retention mode.
+    #[must_use]
+    pub const fn with_user_name_mode(mut self, mode: UserNameMode) -> Self {
+        self.user_name_mode = mode;
+        self
+    }
+
+    /// Overrides the client IP retention mode.
+    #[must_use]
+    pub const fn with_ip_mode(mut self, mode: AuditIpMode) -> Self {
+        self.ip_mode = mode;
+        self
+    }
 }
 
-/// Masks an email address preserving 0–2 leading local-part characters and domain.
+/// Masks an email address preserving 0–2 leading local-part characters and a single valid domain.
+///
+/// Ambiguous inputs (missing `@`, multiple `@`, empty local or domain part, whitespace inside
+/// address parts, or non-domain characters after `@`) return `"[redacted]"` so sensitive tails are
+/// never leaked.
 ///
 /// Examples:
 /// - `wfischer@acme.com` -> `wf******@acme.com`
 /// - `bob@acme.com` -> `b**@acme.com`
 /// - `a@acme.com` -> `*@acme.com`
+/// - `alice@secret@acme.com` -> `[redacted]`
 #[must_use]
 pub fn redact_email(email: &str) -> String {
     let trimmed = email.trim();
     let Some((local, domain)) = trimmed.split_once('@') else {
-        return "[redacted]".to_owned();
+        return REDACTED_MARKER.to_owned();
     };
-    let masked_local = mask_token(local);
-    let trimmed_domain = domain.trim();
-    if trimmed_domain.is_empty() {
-        masked_local
-    } else {
-        format!("{masked_local}@{trimmed_domain}")
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || local.chars().any(char::is_whitespace)
+        || domain.chars().any(char::is_whitespace)
+        || local.contains('\0')
+        || domain.contains('\0')
+        || !is_plausible_domain(domain)
+    {
+        return REDACTED_MARKER.to_owned();
     }
+    let masked_local = mask_token(local);
+    format!("{masked_local}@{domain}")
 }
 
 /// Masks a `user_name` (email address, username, or multi-word display name).
 ///
+/// - Exact `"[redacted]"` values are preserved idempotently.
 /// - Strings containing `@` are masked with [`redact_email`].
-/// - Whitespace-separated words are masked individually while keeping 0–2 leading characters.
-/// - Already-masked tokens containing `*` are preserved idempotently.
+/// - Whitespace-separated words are masked individually by character count while keeping 0–2
+///   leading characters; already-masked tokens (`chars[visible..]` strictly non-empty `'*'`) are
+///   preserved idempotently.
 #[must_use]
 pub fn redact_user_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+    if trimmed == REDACTED_MARKER {
+        return REDACTED_MARKER.to_owned();
     }
     if trimmed.contains('@') {
         return redact_email(trimmed);
@@ -146,11 +179,29 @@ pub fn format_user_name(raw: Option<&str>, mode: UserNameMode) -> Option<String>
     }
 }
 
-/// Anonymizes an IP address to `/24` (IPv4) or `/48` (IPv6). Unparseable values return `"[redacted]"`.
+/// Anonymizes an IP address to `/24` (IPv4) or `/48` (IPv6).
+///
+/// Canonical already-truncated networks (`a.b.c.0/24` and `s0:s1:s2::/48`) are preserved
+/// idempotently. Arbitrary CIDRs (non-zero host bits or other prefix lengths) and unparseable
+/// values return `"[redacted]"`.
 #[must_use]
 pub fn truncate_ip(raw: &str) -> String {
-    let Ok(ip) = raw.trim().parse::<IpAddr>() else {
-        return "[redacted]".to_owned();
+    let trimmed = raw.trim();
+    if let Some(addr) = trimmed.strip_suffix("/24")
+        && let Ok(v4) = addr.parse::<Ipv4Addr>()
+        && v4.octets()[3] == 0
+    {
+        return format!("{v4}/24");
+    }
+    if let Some(addr) = trimmed.strip_suffix("/48")
+        && let Ok(v6) = addr.parse::<Ipv6Addr>()
+        && v6.segments()[3..] == [0, 0, 0, 0, 0]
+    {
+        return format!("{v6}/48");
+    }
+
+    let Ok(ip) = trimmed.parse::<IpAddr>() else {
+        return REDACTED_MARKER.to_owned();
     };
     match ip {
         IpAddr::V4(v4) => {
@@ -175,16 +226,29 @@ pub fn format_ip(raw: Option<&str>, mode: AuditIpMode) -> Option<String> {
     }
 }
 
+fn is_plausible_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+}
+
 fn mask_token(token: &str) -> String {
-    if token.contains('*') {
-        return token.to_owned();
-    }
     let chars: Vec<char> = token.chars().collect();
     let visible = match chars.len() {
         0 | 1 => 0,
         2 | 3 => 1,
         _ => 2,
     };
+    if chars
+        .get(visible..)
+        .is_some_and(|tail| !tail.is_empty() && tail.iter().all(|&ch| ch == '*'))
+    {
+        return token.to_owned();
+    }
     let mut out = String::with_capacity(token.len().max(1));
     for &ch in &chars[..visible] {
         out.push(ch);

@@ -24,7 +24,7 @@ pub struct AuditQuery {
     /// Filter by exact event `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Filter by event `name` prefix (e.g. `"auth."`).
+    /// Filter by literal, case-sensitive event `name` prefix (e.g. `"auth."`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_prefix: Option<String>,
     /// Filter by outcome (`ok`, `denied`, `error`).
@@ -44,7 +44,7 @@ pub struct AuditQuery {
     pub until: Option<OffsetDateTime>,
     /// Maximum items per page (default `50`, clamped to `1..=1000`).
     pub limit: u32,
-    /// Zero-based item offset.
+    /// Zero-based item offset (`<= i64::MAX as u64`).
     pub offset: u64,
 }
 
@@ -88,6 +88,13 @@ impl AuditQuery {
         self
     }
 
+    /// Sets exact `user_name` filter.
+    #[must_use]
+    pub fn user_name(mut self, user_name: impl Into<String>) -> Self {
+        self.user_name = Some(user_name.into());
+        self
+    }
+
     /// Sets exact event `name` filter.
     #[must_use]
     pub fn name(mut self, name: impl Into<String>) -> Self {
@@ -95,7 +102,7 @@ impl AuditQuery {
         self
     }
 
-    /// Sets event `name_prefix` filter.
+    /// Sets literal, case-sensitive event `name_prefix` filter.
     #[must_use]
     pub fn name_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.name_prefix = Some(prefix.into());
@@ -157,16 +164,54 @@ impl AuditQuery {
         self.limit.clamp(1, MAX_AUDIT_QUERY_LIMIT)
     }
 
-    /// Validates time range consistency.
+    /// Validates time range, nanosecond bounds, offset range, and absence of NUL bytes.
     ///
     /// # Errors
-    /// Returns [`AuditError::Validation`] if `since >= until`.
+    /// Returns [`AuditError::Validation`] if `since >= until`, if timestamps fall outside the
+    /// signed 64-bit Unix nanosecond range, if `offset > i64::MAX`, or if any string filter
+    /// contains NUL bytes.
     pub fn validate(&self) -> Result<(), AuditError> {
+        for (field, value) in [
+            ("tenant_id", self.tenant_id.as_deref()),
+            ("user_id", self.user_id.as_deref()),
+            ("user_name", self.user_name.as_deref()),
+            ("name", self.name.as_deref()),
+            ("name_prefix", self.name_prefix.as_deref()),
+            ("trace_id", self.trace_id.as_deref()),
+            ("node", self.node.as_deref()),
+        ] {
+            if let Some(text) = value
+                && text.contains('\0')
+            {
+                return Err(AuditError::Validation(format!(
+                    "query `{field}` must not contain NUL bytes"
+                )));
+            }
+        }
+        if let Some(since) = self.since
+            && i64::try_from(since.unix_timestamp_nanos()).is_err()
+        {
+            return Err(AuditError::Validation(
+                "query `since` timestamp is outside the 64-bit Unix nanosecond range".to_owned(),
+            ));
+        }
+        if let Some(until) = self.until
+            && i64::try_from(until.unix_timestamp_nanos()).is_err()
+        {
+            return Err(AuditError::Validation(
+                "query `until` timestamp is outside the 64-bit Unix nanosecond range".to_owned(),
+            ));
+        }
         if let (Some(since), Some(until)) = (self.since, self.until)
             && since >= until
         {
             return Err(AuditError::Validation(
                 "query `since` must be strictly earlier than `until`".to_owned(),
+            ));
+        }
+        if i64::try_from(self.offset).is_err() {
+            return Err(AuditError::Validation(
+                "query `offset` must not exceed i64::MAX".to_owned(),
             ));
         }
         Ok(())
@@ -175,6 +220,7 @@ impl AuditQuery {
 
 /// Paginated slice of [`AuditRecord`] rows returned by [`crate::AuditQueryStore::query`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AuditPage {
     /// Matching records ordered newest-first (`timestamp DESC, id DESC`).
     pub items: Vec<AuditRecord>,
@@ -184,4 +230,17 @@ pub struct AuditPage {
     pub limit: u32,
     /// Zero-based item offset applied.
     pub offset: u64,
+}
+
+impl AuditPage {
+    /// Constructs a new paginated query result.
+    #[must_use]
+    pub const fn new(items: Vec<AuditRecord>, total: u64, limit: u32, offset: u64) -> Self {
+        Self {
+            items,
+            total,
+            limit,
+            offset,
+        }
+    }
 }

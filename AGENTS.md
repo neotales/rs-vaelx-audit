@@ -14,7 +14,7 @@ export TMPDIR=/home/dev/work/tmp/vaelx CARGO_BUILD_JOBS=2
 vjs .github/scripts/check-action-pins.vts
 vjs .github/scripts/check-msrv.vts
 # Set TAG to v plus the candidate's actual version:
-TAG=v0.0.0-alpha.3 vjs .github/scripts/check-release-tag.vts
+TAG=v0.1.0 vjs .github/scripts/check-release-tag.vts
 vjs .github/scripts/publish-plan.vts
 vjs .github/scripts/test-release-gates.vts
 cargo fmt --all -- --check
@@ -46,7 +46,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-default-features --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --all-features --no-deps
 cargo deny --offline --locked check
-cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0555 --ignore RUSTSEC-2024-0436
+cargo audit --deny yanked --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0555 --ignore RUSTSEC-2024-0436
 cargo publish --dry-run --locked -p vaelx-audit-core
 cargo package --locked --no-verify -p vaelx-audit-core
 cargo package --locked --no-verify -p vaelx-audit

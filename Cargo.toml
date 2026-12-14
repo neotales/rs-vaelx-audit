@@ -14,32 +14,31 @@ authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-vaelx-audit"
 
 [workspace.dependencies]
-vaelx-audit-core = { path = "audit-core", version = "0.0.0-alpha.3" }
-vaelx-audit = { path = "audit", version = "0.0.0-alpha.3" }
+vaelx-audit-core = { path = "audit-core", version = "=0.1.0" }
+vaelx-audit = { path = "audit", version = "=0.1.0" }
 
-neotales-retry = "0.0.0-alpha.2"
-neotales-dbapi = "0.0.0-alpha.5"
-neotales-dbapi-sqlite = "0.0.0-alpha.5"
-neotales-dbapi-postgres = "0.0.0-alpha.5"
-neotales-dbapi-mysql = "0.0.0-alpha.5"
-neotales-dbapi-mariadb = "0.0.0-alpha.5"
-neotales-dbapi-mssql = "0.0.0-alpha.5"
-neotales-dbapi-clickhouse = "0.0.0-alpha.5"
-neotales-dbapi-libsql = "0.0.0-alpha.5"
-neotales-migration = "0.0.0-alpha.5"
-neotales-migration-sqlite = "0.0.0-alpha.5"
-neotales-migration-postgres = "0.0.0-alpha.5"
-neotales-migration-mysql = "0.0.0-alpha.5"
-neotales-migration-mariadb = "0.0.0-alpha.5"
-neotales-migration-mssql = "0.0.0-alpha.5"
-neotales-migration-clickhouse = "0.0.0-alpha.5"
-neotales-migration-libsql = "0.0.0-alpha.5"
+neotales-retry = "0.1.0"
+neotales-dbapi = "0.1.0"
+neotales-dbapi-sqlite = "0.1.0"
+neotales-dbapi-postgres = "0.1.0"
+neotales-dbapi-mysql = "0.1.0"
+neotales-dbapi-mariadb = "0.1.0"
+neotales-dbapi-mssql = "0.1.0"
+neotales-dbapi-clickhouse = "0.1.0"
+neotales-dbapi-libsql = "0.1.0"
+neotales-migration = "0.1.0"
+neotales-migration-sqlite = "0.1.0"
+neotales-migration-postgres = "0.1.0"
+neotales-migration-mysql = "0.1.0"
+neotales-migration-mariadb = "0.1.0"
+neotales-migration-mssql = "0.1.0"
+neotales-migration-libsql = "0.1.0"
 
 async-trait = "0.1"
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde-well-known"] }
 tokio = { version = "1.47", features = ["macros", "rt", "sync", "time"] }

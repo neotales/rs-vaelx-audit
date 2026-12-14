@@ -11,6 +11,7 @@ use crate::record::AuditRecord;
 
 /// Broad storage/delivery category reported by an audit sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SinkKind {
     /// Relational or analytical SQL database (`neotales-dbapi`).
     Database,
@@ -29,7 +30,9 @@ pub enum SinkKind {
 }
 
 /// Runtime capability descriptor advertised by an [`AuditSink`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SinkCapabilities {
     /// Target sink category.
     pub kind: SinkKind,
@@ -39,6 +42,10 @@ pub struct SinkCapabilities {
     pub supports_query: bool,
     /// Whether writes are intended for append-only / WORM storage.
     pub immutable_worm: bool,
+    /// Whether [`AuditBatchSink::write_batch`] persists all-or-nothing atomically.
+    pub atomic_batch: bool,
+    /// Whether retrying a write with an uncertain outcome is safe/idempotent by `record.id`.
+    pub idempotent_writes: bool,
 }
 
 impl SinkCapabilities {
@@ -50,7 +57,44 @@ impl SinkCapabilities {
             supports_batch: false,
             supports_query: false,
             immutable_worm: false,
+            atomic_batch: false,
+            idempotent_writes: false,
         }
+    }
+
+    /// Sets [`Self::supports_batch`].
+    #[must_use]
+    pub const fn with_batch(mut self, supports_batch: bool) -> Self {
+        self.supports_batch = supports_batch;
+        self
+    }
+
+    /// Sets [`Self::supports_query`].
+    #[must_use]
+    pub const fn with_query(mut self, supports_query: bool) -> Self {
+        self.supports_query = supports_query;
+        self
+    }
+
+    /// Sets [`Self::immutable_worm`].
+    #[must_use]
+    pub const fn with_immutable_worm(mut self, immutable_worm: bool) -> Self {
+        self.immutable_worm = immutable_worm;
+        self
+    }
+
+    /// Sets [`Self::atomic_batch`].
+    #[must_use]
+    pub const fn with_atomic_batch(mut self, atomic_batch: bool) -> Self {
+        self.atomic_batch = atomic_batch;
+        self
+    }
+
+    /// Sets [`Self::idempotent_writes`].
+    #[must_use]
+    pub const fn with_idempotent_writes(mut self, idempotent_writes: bool) -> Self {
+        self.idempotent_writes = idempotent_writes;
+        self
     }
 }
 
@@ -68,13 +112,21 @@ pub trait AuditSink: Send + Sync {
 }
 
 /// Batched asynchronous audit sink for high-throughput background workers and HTTP bulk ingestion APIs
-/// (Azure Log Analytics DCE/DCR, `OpenSearch` `_bulk`, `ClickHouse` batch inserts, WORM object rollups).
+/// (Azure Log Analytics DCE/DCR, `OpenSearch` `_bulk`, WORM object rollups).
+///
+/// The default implementation writes records sequentially and returns
+/// [`AuditError::BatchPartial`] if a failure occurs after at least one leading record succeeds.
 #[async_trait]
 pub trait AuditBatchSink: AuditSink {
-    /// Persists a slice of validated [`AuditRecord`] values in a single transaction or bulk request.
+    /// Persists a slice of validated [`AuditRecord`] values in a transaction or bulk request.
     async fn write_batch(&self, records: &[AuditRecord]) -> Result<(), AuditError> {
-        for record in records {
-            self.write(record).await?;
+        for (idx, record) in records.iter().enumerate() {
+            if let Err(err) = self.write(record).await {
+                if idx == 0 {
+                    return Err(err);
+                }
+                return Err(AuditError::batch_partial(self.name(), idx, idx, err));
+            }
         }
         Ok(())
     }
@@ -90,9 +142,9 @@ pub trait AuditQueryStore: Send + Sync {
     async fn get_by_id(&self, id: Uuid) -> Result<Option<AuditRecord>, AuditError>;
 }
 
-/// Synchronous record enricher applied before validation and sink fan-out.
+/// Synchronous record enricher applied before final privacy enforcement, validation, and sink fan-out.
 pub trait AuditEnricher: Send + Sync {
-    /// Mutates `record` in place (for example, attaching deployment tags or hash-chain digests).
+    /// Mutates `record` in place (for example, attaching deployment tags).
     fn enrich(&self, record: &mut AuditRecord);
 }
 
@@ -108,6 +160,9 @@ impl AuditSink for NoopAuditSink {
 
     fn capabilities(&self) -> SinkCapabilities {
         SinkCapabilities::new(SinkKind::Custom)
+            .with_batch(true)
+            .with_atomic_batch(true)
+            .with_idempotent_writes(true)
     }
 
     async fn write(&self, _record: &AuditRecord) -> Result<(), AuditError> {
@@ -160,12 +215,10 @@ impl AuditSink for MemoryAuditSink {
     }
 
     fn capabilities(&self) -> SinkCapabilities {
-        SinkCapabilities {
-            kind: SinkKind::Memory,
-            supports_batch: true,
-            supports_query: true,
-            immutable_worm: false,
-        }
+        SinkCapabilities::new(SinkKind::Memory)
+            .with_batch(true)
+            .with_query(true)
+            .with_atomic_batch(true)
     }
 
     async fn write(&self, record: &AuditRecord) -> Result<(), AuditError> {
@@ -202,10 +255,9 @@ impl AuditQueryStore for MemoryAuditSink {
             .records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut matched: Vec<AuditRecord> = guard
+        let mut matched: Vec<&AuditRecord> = guard
             .iter()
             .filter(|rec| matches_query(rec, query))
-            .cloned()
             .collect();
         matched.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
         let total = u64::try_from(matched.len()).unwrap_or(u64::MAX);
@@ -215,13 +267,9 @@ impl AuditQueryStore for MemoryAuditSink {
             .into_iter()
             .skip(offset_usize)
             .take(limit as usize)
+            .cloned()
             .collect();
-        Ok(AuditPage {
-            items,
-            total,
-            limit,
-            offset: query.offset,
-        })
+        Ok(AuditPage::new(items, total, limit, query.offset))
     }
 
     async fn get_by_id(&self, id: Uuid) -> Result<Option<AuditRecord>, AuditError> {

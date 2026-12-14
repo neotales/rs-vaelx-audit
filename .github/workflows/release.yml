@@ -139,17 +139,41 @@ jobs:
       # `cargo audit` reads no config file; keep this `--ignore` list
       # synchronized with `deny.toml` and drop entries once resolved.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0555 --ignore RUSTSEC-2024-0436
+        run: cargo audit --deny yanked --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0555 --ignore RUSTSEC-2024-0436
 
       - name: Package without publishing
         env:
           CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
           cargo publish --dry-run --locked -p vaelx-audit-core
           cargo package --locked --no-verify -p vaelx-audit-core
-          cargo package --locked --no-verify -p vaelx-audit
-          cargo package --locked --no-verify -p vaelx-audit-sink-dbapi
+          printf '%s\n' vaelx-audit-core > "$scratch/verified"
+
+          check_upper_package() {
+            local pkg="$1" status="$2" deps
+            cat "$scratch/output"
+            if [ "$status" -ne 0 ]; then
+              deps=$(RELEASE_CLASSIFY_FILE="$scratch/output" RELEASE_PACKAGE="$pkg" \
+                RELEASE_STATUS="$status" RELEASE_COMMAND=package \
+                RELEASE_VERIFIED_FILE="$scratch/verified" \
+                vjs .github/scripts/publish-plan.vts)
+              [ -n "$deps" ]
+            fi
+            printf '%s\n' "$pkg" >> "$scratch/verified"
+          }
+
+          cargo package --list --locked -p vaelx-audit >/dev/null
+          status=0
+          cargo package --locked --no-verify -p vaelx-audit > "$scratch/output" 2>&1 || status=$?
+          check_upper_package vaelx-audit "$status"
+
+          cargo package --list --locked -p vaelx-audit-sink-dbapi >/dev/null
+          status=0
+          cargo package --locked --no-verify -p vaelx-audit-sink-dbapi > "$scratch/output" 2>&1 || status=$?
+          check_upper_package vaelx-audit-sink-dbapi "$status"
 
   version:
     name: tag matches the crate versions

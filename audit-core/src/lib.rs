@@ -9,14 +9,22 @@ pub mod query;
 pub mod record;
 pub mod sink;
 
-pub use error::AuditError;
-pub use otel::{OtelContext, OtelContextProvider};
+pub use error::{AuditError, SinkErrorKind};
+pub use otel::{
+    MAX_SERVICE_NAME_BYTES, MAX_TRACE_STATE_BYTES, OtelContext, OtelContextProvider,
+    is_valid_span_id, is_valid_trace_id,
+};
 pub use privacy::{
     AuditIpMode, PrivacyPolicy, UserNameMode, format_ip, format_user_name, redact_email,
     redact_user_name, truncate_ip,
 };
 pub use query::{AuditPage, AuditQuery, MAX_AUDIT_QUERY_LIMIT};
-pub use record::{AuditOutcome, AuditRecord};
+pub use record::{
+    AuditOutcome, AuditRecord, MAX_AUDIT_DIMENSIONS_JSON_BYTES, MAX_AUDIT_IP_BYTES,
+    MAX_AUDIT_METADATA_JSON_BYTES, MAX_AUDIT_NAME_BYTES, MAX_AUDIT_NODE_BYTES,
+    MAX_AUDIT_RECORD_ENCODED_BYTES, MAX_AUDIT_TENANT_ID_BYTES, MAX_AUDIT_USER_AGENT_BYTES,
+    MAX_AUDIT_USER_ID_BYTES, MAX_AUDIT_USER_NAME_BYTES,
+};
 #[cfg(feature = "tracing")]
 pub use sink::TracingAuditSink;
 pub use sink::{
@@ -26,13 +34,16 @@ pub use sink::{
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
     use serde_json::json;
-    use time::{Duration, OffsetDateTime};
+    use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
     use super::*;
 
     #[test]
-    fn parses_valid_w3c_traceparent_and_rejects_invalid() {
+    fn parses_valid_w3c_traceparent_and_rejects_invalid_and_zero_ids() {
         let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let ctx = OtelContext::from_traceparent(header, Some("congo=t61rcWkgMzE"))
             .expect("valid traceparent")
@@ -52,6 +63,35 @@ mod tests {
             ctx.to_traceparent().as_deref(),
             Some("00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01")
         );
+        assert!(ctx.validate().is_ok());
+
+        // Zero and malformed span IDs never produce a traceparent and fail validation.
+        let zero_span = ctx.clone().with_span_id("0000000000000000");
+        assert!(zero_span.to_traceparent().is_none());
+        assert!(matches!(
+            zero_span.validate(),
+            Err(AuditError::Validation(_))
+        ));
+
+        let bad_span = ctx.clone().with_span_id("not-hex");
+        assert!(bad_span.to_traceparent().is_none());
+        assert!(matches!(
+            bad_span.validate(),
+            Err(AuditError::Validation(_))
+        ));
+
+        let bad_parent = ctx.clone().with_parent_span_id("0000000000000000");
+        assert!(matches!(
+            bad_parent.validate(),
+            Err(AuditError::Validation(_))
+        ));
+
+        let bad_trace = ctx.with_trace_id("00000000000000000000000000000000");
+        assert!(bad_trace.to_traceparent().is_none());
+        assert!(matches!(
+            bad_trace.validate(),
+            Err(AuditError::Validation(_))
+        ));
 
         assert!(
             OtelContext::from_traceparent(
@@ -77,16 +117,49 @@ mod tests {
     }
 
     #[test]
-    fn redacts_emails_usernames_and_ips_with_idempotency() {
+    fn redacts_emails_usernames_and_ips_with_strict_idempotency() {
         assert_eq!(redact_user_name("wfischer@acme.com"), "wf******@acme.com");
         assert_eq!(redact_user_name("wfischer"), "wf******");
         assert_eq!(redact_user_name("alice smith"), "al*** sm***");
         assert_eq!(redact_user_name("bob"), "b**");
         assert_eq!(redact_user_name("a"), "*");
 
+        // Raw `*` inside usernames/passwords must still mask by character count.
+        assert_eq!(redact_user_name("alice*secret"), "al**********");
+        assert_eq!(redact_user_name("*secret*"), "*s******");
+        assert_eq!(redact_user_name("a*b"), "a**");
+        assert_eq!(
+            redact_user_name("alice*secret@acme.com"),
+            "al**********@acme.com"
+        );
+
+        // Unicode character-count masking never panics on multi-byte boundaries.
+        assert_eq!(redact_user_name("é"), "*");
+        assert_eq!(redact_user_name("åäö"), "å**");
+        assert_eq!(redact_user_name("üsername"), "üs******");
+
+        // Ambiguous or multi-@ email inputs return "[redacted]" rather than leaking tails.
+        assert_eq!(redact_email("alice@secret@acme.com"), "[redacted]");
+        assert_eq!(redact_user_name("alice@secret@acme.com"), "[redacted]");
+        assert_eq!(redact_email("alice@"), "[redacted]");
+        assert_eq!(redact_email("@acme.com"), "[redacted]");
+        assert_eq!(redact_email("alice smith@acme.com"), "[redacted]");
+        assert_eq!(redact_email("alice@acme.com/secret"), "[redacted]");
+        assert_eq!(redact_email("p@ssw0rd!"), "[redacted]");
+        assert_eq!(redact_user_name("[redacted]"), "[redacted]");
+
         // Idempotent once already masked.
-        let masked = redact_user_name("wfischer@acme.com");
-        assert_eq!(redact_user_name(&masked), masked);
+        for sample in [
+            "wfischer@acme.com",
+            "alice*secret",
+            "alice smith",
+            "alice@secret@acme.com",
+            "åäö",
+            "a",
+        ] {
+            let masked = redact_user_name(sample);
+            assert_eq!(redact_user_name(&masked), masked, "sample={sample}");
+        }
 
         assert_eq!(
             format_user_name(Some("wfischer@acme.com"), UserNameMode::Omit),
@@ -97,15 +170,183 @@ mod tests {
             Some("wfischer@acme.com")
         );
 
+        // IP truncation is idempotent ONLY for canonical /24 and /48 networks.
+        let v4 = truncate_ip("203.0.113.42");
+        assert_eq!(v4, "203.0.113.0/24");
+        assert_eq!(truncate_ip(&v4), "203.0.113.0/24");
+
+        let v6 = truncate_ip("2001:db8:85a3::8a2e:370:7334");
+        assert_eq!(v6, "2001:db8:85a3::/48");
+        assert_eq!(truncate_ip(&v6), "2001:db8:85a3::/48");
         assert_eq!(
-            format_ip(Some("203.0.113.42"), AuditIpMode::Truncated).as_deref(),
-            Some("203.0.113.0/24")
+            truncate_ip("2001:0db8:85a3:0:0:0:0:0/48"),
+            "2001:db8:85a3::/48"
         );
-        assert_eq!(
-            format_ip(Some("2001:db8:85a3::8a2e:370:7334"), AuditIpMode::Truncated).as_deref(),
-            Some("2001:db8:85a3::/48")
-        );
+
+        // Arbitrary CIDRs are redacted rather than passed through.
+        assert_eq!(truncate_ip("203.0.113.42/24"), "[redacted]");
+        assert_eq!(truncate_ip("203.0.113.0/16"), "[redacted]");
+        assert_eq!(truncate_ip("2001:db8:85a3:1::/48"), "[redacted]");
+        assert_eq!(truncate_ip("2001:db8:85a3::/64"), "[redacted]");
         assert_eq!(format_ip(Some("203.0.113.42"), AuditIpMode::None), None);
+    }
+
+    #[test]
+    fn record_and_query_validation_enforce_bounds_nul_and_nanosecond_range() {
+        let base = AuditRecord::new("auth.ok");
+        assert!(base.validate().is_ok());
+
+        // Padded 257-byte name must fail even though trimmed is <= 256.
+        let padded_name = AuditRecord::new(format!("   {}", "a".repeat(254)));
+        assert!(matches!(
+            padded_name.validate(),
+            Err(AuditError::Validation(_))
+        ));
+
+        // NUL bytes in fields and JSON fail.
+        let nul_tenant = AuditRecord::new("auth.ok").with_tenant_id("ac\0me");
+        assert!(matches!(
+            nul_tenant.validate(),
+            Err(AuditError::Validation(_))
+        ));
+        let nul_meta = AuditRecord::new("auth.ok").with_metadata("k\0", json!("v"));
+        assert!(matches!(
+            nul_meta.validate(),
+            Err(AuditError::Validation(_))
+        ));
+
+        // Column-aligned length bounds.
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_tenant_id("t".repeat(129))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_user_id("u".repeat(129))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_user_name_raw("u".repeat(321))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_user_agent("a".repeat(MAX_AUDIT_USER_AGENT_BYTES + 1))
+                .validate()
+                .is_err()
+        );
+
+        // Timestamp out-of-range (pre-1678 and post-2262) must fail instead of clamping.
+        let pre_1678 = PrimitiveDateTime::new(
+            Date::from_calendar_date(1677, Month::January, 1).unwrap(),
+            Time::MIDNIGHT,
+        )
+        .assume_utc();
+        let post_2262 = PrimitiveDateTime::new(
+            Date::from_calendar_date(2263, Month::January, 1).unwrap(),
+            Time::MIDNIGHT,
+        )
+        .assume_utc();
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_timestamp(pre_1678)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_timestamp(post_2262)
+                .validate()
+                .is_err()
+        );
+
+        // Non-object metadata / dimensions rejected.
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_metadata_object(json!("scalar"))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_dimensions_object(json!([1, 2]))
+                .validate()
+                .is_err()
+        );
+
+        // Oversized metadata rejected.
+        assert!(
+            AuditRecord::new("auth.ok")
+                .with_metadata("blob", json!("x".repeat(MAX_AUDIT_METADATA_JSON_BYTES)))
+                .validate()
+                .is_err()
+        );
+
+        // Query validation: offset > i64::MAX, nanosecond overflow, NUL bytes.
+        assert!(
+            AuditQuery::new()
+                .offset((i64::MAX as u64) + 1)
+                .validate()
+                .is_err()
+        );
+        assert!(AuditQuery::new().since(pre_1678).validate().is_err());
+        assert!(AuditQuery::new().until(post_2262).validate().is_err());
+        assert!(AuditQuery::new().tenant_id("a\0b").validate().is_err());
+    }
+
+    struct PartialFailSink {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AuditSink for PartialFailSink {
+        fn name(&self) -> &'static str {
+            "partial-fail"
+        }
+
+        fn capabilities(&self) -> SinkCapabilities {
+            SinkCapabilities::new(SinkKind::Custom).with_batch(true)
+        }
+
+        async fn write(&self, _record: &AuditRecord) -> Result<(), AuditError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                return Err(AuditError::sink("partial-fail", "row 2 constraint"));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl AuditBatchSink for PartialFailSink {}
+
+    #[tokio::test]
+    async fn default_batch_impl_reports_partial_persistence() {
+        let sink = PartialFailSink {
+            calls: AtomicUsize::new(0),
+        };
+        let recs = [
+            AuditRecord::new("e1"),
+            AuditRecord::new("e2"),
+            AuditRecord::new("e3"),
+        ];
+        let err = sink
+            .write_batch(&recs)
+            .await
+            .expect_err("row 2 must fail batch");
+        assert!(matches!(
+            err,
+            AuditError::BatchPartial {
+                persisted: 1,
+                failed_index: 1,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

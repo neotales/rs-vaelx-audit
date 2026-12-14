@@ -1,14 +1,15 @@
 [package]
 name = "vaelx-audit-sink-dbapi"
-description = "Database AuditSink and AuditQueryStore over neotales-dbapi (SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, ClickHouse, libSQL)"
-version = "0.0.0-alpha.3"
+description = "Database AuditSink and AuditQueryStore over neotales-dbapi (SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL; DDL for ClickHouse and D1)"
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
-keywords = ["audit", "dbapi", "sqlite", "postgres", "clickhouse"]
+exclude = [".github/", "RELEASE.md"]
+keywords = ["audit", "dbapi", "sqlite", "postgres", "mssql"]
 categories = ["asynchronous", "database"]
 
 [package.metadata.docs.rs]
@@ -21,7 +22,7 @@ postgres = ["dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres"]
 mysql = ["dep:neotales-dbapi-mysql", "dep:neotales-migration-mysql"]
 mariadb = ["dep:neotales-dbapi-mariadb", "dep:neotales-migration-mariadb"]
 mssql = ["dep:neotales-dbapi-mssql", "dep:neotales-migration-mssql"]
-clickhouse = ["dep:neotales-dbapi-clickhouse", "dep:neotales-migration-clickhouse"]
+clickhouse = ["dep:neotales-dbapi-clickhouse"]
 libsql = ["dep:neotales-dbapi-libsql", "dep:neotales-migration-libsql"]
 all-databases = ["sqlite", "postgres", "mysql", "mariadb", "mssql", "clickhouse", "libsql"]
 
@@ -40,7 +41,6 @@ neotales-migration-mariadb = { workspace = true, optional = true }
 neotales-dbapi-mssql = { workspace = true, optional = true }
 neotales-migration-mssql = { workspace = true, optional = true }
 neotales-dbapi-clickhouse = { workspace = true, optional = true }
-neotales-migration-clickhouse = { workspace = true, optional = true }
 neotales-dbapi-libsql = { workspace = true, optional = true }
 neotales-migration-libsql = { workspace = true, optional = true }
 serde_json.workspace = true

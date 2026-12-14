@@ -14,15 +14,11 @@ version = 2
 yanked = "deny"
 unmaintained = "transitive"
 ignore = [
-  # rustls-pemfile 2.2.0 is pulled transitively by neotales-dbapi-tls / neotales-dbapi-clickhouse 0.0.0-alpha.3
-  # (behind postgres, mysql, mariadb, and clickhouse features in vaelx-audit-sink-dbapi);
-  # delete when neotales-dbapi-tls migrates to rustls-pki-types::pem::PemObject.
-  { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is a transitive dependency of neotales-dbapi-tls and neotales-dbapi-clickhouse 0.0.0-alpha.3; delete when neotales-dbapi-tls migrates to rustls-pki-types" },
-  # chrono / chrono-tz / paste are pulled transitively by optional neotales-dbapi-clickhouse / neotales-dbapi-libsql 0.0.0-alpha.3
-  # (neotales-klickhouse / neotales-libsql forks). Delete when upstream rs-db replaces chrono-tz and paste.
-  { id = "RUSTSEC-2026-0543", reason = "chrono is required transitively by neotales-klickhouse and neotales-libsql 0.0.0-alpha.3 behind optional clickhouse/libsql features; delete when rs-db upgrades" },
-  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is required transitively by neotales-klickhouse 0.0.0-alpha.3 behind the optional clickhouse feature; delete when rs-db upgrades" },
-  { id = "RUSTSEC-2024-0436", reason = "paste is required transitively by neotales-klickhouse and neotales-libsql 0.0.0-alpha.3 behind optional clickhouse/libsql features; delete when rs-db replaces paste with pastey" },
+  # chrono / chrono-tz / paste are pulled transitively by optional neotales-dbapi-clickhouse / neotales-dbapi-libsql 0.1.0
+  # (neotales-klickhouse / neotales-libsql 0.1.0 forks). Delete when upstream rs-db replaces chrono-tz and paste.
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is required transitively by neotales-klickhouse and neotales-libsql 0.1.0 behind optional clickhouse/libsql features; delete when rs-db upgrades" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4 is required transitively by neotales-klickhouse 0.1.0 behind the optional clickhouse feature; delete when rs-db upgrades" },
+  { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is required transitively by neotales-klickhouse and neotales-libsql 0.1.0 behind optional clickhouse/libsql features; delete when rs-db replaces paste with pastey" },
 ]
 
 [licenses]
@@ -30,11 +26,9 @@ allow = [
   "MIT",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
-  "BSD-2-Clause",
   "BSD-3-Clause",
   "CDLA-Permissive-2.0",
   "ISC",
-  "MPL-2.0",
   "Unicode-3.0",
   "Zlib",
 ]

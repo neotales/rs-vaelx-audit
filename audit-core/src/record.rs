@@ -1,6 +1,7 @@
 //! Structured audit record model and validation rules.
 
 use std::fmt;
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -10,6 +11,27 @@ use uuid::Uuid;
 use crate::error::AuditError;
 use crate::otel::OtelContext;
 use crate::privacy::{AuditIpMode, UserNameMode, format_ip, format_user_name};
+
+/// Maximum UTF-8 byte length for [`AuditRecord::name`].
+pub const MAX_AUDIT_NAME_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for [`AuditRecord::tenant_id`].
+pub const MAX_AUDIT_TENANT_ID_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for [`AuditRecord::user_id`].
+pub const MAX_AUDIT_USER_ID_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for [`AuditRecord::user_name`].
+pub const MAX_AUDIT_USER_NAME_BYTES: usize = 320;
+/// Maximum UTF-8 byte length for [`AuditRecord::ip`].
+pub const MAX_AUDIT_IP_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for [`AuditRecord::user_agent`].
+pub const MAX_AUDIT_USER_AGENT_BYTES: usize = 2_048;
+/// Maximum UTF-8 byte length for [`AuditRecord::node`].
+pub const MAX_AUDIT_NODE_BYTES: usize = 255;
+/// Maximum serialized UTF-8 byte length for [`AuditRecord::metadata`].
+pub const MAX_AUDIT_METADATA_JSON_BYTES: usize = 48 * 1024;
+/// Maximum serialized UTF-8 byte length for [`AuditRecord::dimensions`].
+pub const MAX_AUDIT_DIMENSIONS_JSON_BYTES: usize = 16 * 1024;
+/// Maximum total encoded payload byte budget across all [`AuditRecord`] fields.
+pub const MAX_AUDIT_RECORD_ENCODED_BYTES: usize = 64 * 1024;
 
 /// Outcome of an audited operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -109,6 +131,51 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_owned())
     }
+}
+
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len(value: &Value) -> Result<usize, AuditError> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn json_contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(json_contains_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || json_contains_nul(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn validate_optional_text(
+    field: &str,
+    value: Option<&str>,
+    max_bytes: usize,
+) -> Result<(), AuditError> {
+    if let Some(text) = value
+        && (text.is_empty() || text.len() > max_bytes || text.contains('\0'))
+    {
+        return Err(AuditError::Validation(format!(
+            "record {field} must be 1..={max_bytes} bytes without NUL"
+        )));
+    }
+    Ok(())
 }
 
 impl AuditRecord {
@@ -248,18 +315,84 @@ impl AuditRecord {
         self
     }
 
-    /// Validates field bounds and guarantees `metadata` and `dimensions` are JSON objects.
+    /// Returns the total encoded payload byte footprint across all fields and serialized JSON.
     ///
     /// # Errors
-    /// Returns [`AuditError::Validation`] if `name` is empty or exceeds 256 bytes, if `node` or
-    /// `ip` exceed storage bounds, or if `metadata` / `dimensions` are not JSON objects.
+    /// Returns [`AuditError::Serialization`] if `metadata` or `dimensions` fail JSON encoding.
+    pub fn encoded_bytes(&self) -> Result<usize, AuditError> {
+        let meta_len = json_encoded_len(&self.metadata)?;
+        let dims_len = json_encoded_len(&self.dimensions)?;
+        Ok(self.encoded_bytes_with_json_lens(meta_len, dims_len))
+    }
+
+    fn encoded_bytes_with_json_lens(&self, meta_len: usize, dims_len: usize) -> usize {
+        let mut total = 36_usize // UUID string representation
+            .saturating_add(self.name.len())
+            .saturating_add(self.outcome.as_str().len())
+            .saturating_add(8); // i64 Unix ns timestamp
+        for s in [
+            self.tenant_id.as_deref(),
+            self.user_id.as_deref(),
+            self.user_name.as_deref(),
+            self.ip.as_deref(),
+            self.user_agent.as_deref(),
+            self.node.as_deref(),
+            self.otel.trace_id.as_deref(),
+            self.otel.span_id.as_deref(),
+            self.otel.parent_span_id.as_deref(),
+            self.otel.trace_state.as_deref(),
+            self.otel.service_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            total = total.saturating_add(s.len());
+        }
+        if self.otel.trace_flags.is_some() {
+            total = total.saturating_add(8);
+        }
+        total.saturating_add(meta_len).saturating_add(dims_len)
+    }
+
+    /// Validates field bounds, NUL-byte absence, timestamp range, `OTel` IDs, and JSON object types.
+    ///
+    /// # Errors
+    /// Returns [`AuditError::Validation`] or [`AuditError::Serialization`] if any constraint fails.
     pub fn validate(&self) -> Result<(), AuditError> {
-        let name = self.name.trim();
-        if name.is_empty() || name.len() > 256 {
+        if self.name.trim().is_empty()
+            || self.name.len() > MAX_AUDIT_NAME_BYTES
+            || self.name.contains('\0')
+        {
+            return Err(AuditError::Validation(format!(
+                "record name must be 1..={MAX_AUDIT_NAME_BYTES} bytes without NUL"
+            )));
+        }
+        if i64::try_from(self.timestamp.unix_timestamp_nanos()).is_err() {
             return Err(AuditError::Validation(
-                "record name must be 1..=256 bytes".to_owned(),
+                "record timestamp is outside the 64-bit Unix nanosecond range".to_owned(),
             ));
         }
+
+        validate_optional_text(
+            "tenant_id",
+            self.tenant_id.as_deref(),
+            MAX_AUDIT_TENANT_ID_BYTES,
+        )?;
+        validate_optional_text("user_id", self.user_id.as_deref(), MAX_AUDIT_USER_ID_BYTES)?;
+        validate_optional_text(
+            "user_name",
+            self.user_name.as_deref(),
+            MAX_AUDIT_USER_NAME_BYTES,
+        )?;
+        validate_optional_text("ip", self.ip.as_deref(), MAX_AUDIT_IP_BYTES)?;
+        validate_optional_text(
+            "user_agent",
+            self.user_agent.as_deref(),
+            MAX_AUDIT_USER_AGENT_BYTES,
+        )?;
+        validate_optional_text("node", self.node.as_deref(), MAX_AUDIT_NODE_BYTES)?;
+        self.otel.validate()?;
+
         if !self.metadata.is_object() {
             return Err(AuditError::Validation(
                 "record metadata must be a JSON object".to_owned(),
@@ -270,20 +403,35 @@ impl AuditRecord {
                 "record dimensions must be a JSON object".to_owned(),
             ));
         }
-        if let Some(ref ip) = self.ip
-            && ip.len() > 128
-        {
+        if json_contains_nul(&self.metadata) {
             return Err(AuditError::Validation(
-                "record ip must not exceed 128 bytes".to_owned(),
+                "record metadata must not contain NUL bytes".to_owned(),
             ));
         }
-        if let Some(ref node) = self.node
-            && node.len() > 255
-        {
+        if json_contains_nul(&self.dimensions) {
             return Err(AuditError::Validation(
-                "record node must not exceed 255 bytes".to_owned(),
+                "record dimensions must not contain NUL bytes".to_owned(),
             ));
         }
+
+        let meta_len = json_encoded_len(&self.metadata)?;
+        if meta_len > MAX_AUDIT_METADATA_JSON_BYTES {
+            return Err(AuditError::Validation(format!(
+                "record metadata JSON must not exceed {MAX_AUDIT_METADATA_JSON_BYTES} bytes"
+            )));
+        }
+        let dims_len = json_encoded_len(&self.dimensions)?;
+        if dims_len > MAX_AUDIT_DIMENSIONS_JSON_BYTES {
+            return Err(AuditError::Validation(format!(
+                "record dimensions JSON must not exceed {MAX_AUDIT_DIMENSIONS_JSON_BYTES} bytes"
+            )));
+        }
+        if self.encoded_bytes_with_json_lens(meta_len, dims_len) > MAX_AUDIT_RECORD_ENCODED_BYTES {
+            return Err(AuditError::Validation(format!(
+                "record encoded size must not exceed {MAX_AUDIT_RECORD_ENCODED_BYTES} bytes"
+            )));
+        }
+
         Ok(())
     }
 }
