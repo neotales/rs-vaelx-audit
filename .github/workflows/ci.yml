@@ -5,8 +5,8 @@ name: ci
 # the committed Cargo.lock rather than a silently re-resolved graph.
 # `--all-targets` does not run doctests, so doctests are a separate --doc pass.
 # VaelJS is a Linux amd64 binary, so setup-vjs runs only in Linux jobs; the
-# per-crate isolated feature lanes run on Linux and the three-OS matrix covers
-# the default and all-features workspace surfaces everywhere.
+# per-crate isolated feature lanes run in parallel on Linux and the three-OS
+# matrix covers the default and all-features workspace surfaces everywhere.
 
 on:
   push:
@@ -28,13 +28,41 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  gates:
+    name: gates and fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+
+      - uses: ./.github/actions/setup-vjs
+
+      - name: Check action pins, MSRV, publish plan, and release gates (Linux)
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/check-msrv.vts
+          vjs .github/scripts/publish-plan.vts
+          vjs .github/scripts/test-release-gates.vts
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -46,29 +74,10 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: ci
-
-      - uses: ./.github/actions/setup-vjs
-        if: matrix.os == 'ubuntu-latest'
-
-      - name: Check action pins, MSRV, and release gates (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          vjs .github/scripts/check-action-pins.vts
-          vjs .github/scripts/check-msrv.vts
-          vjs .github/scripts/test-release-gates.vts
-
-      - name: Format
-        run: cargo fmt --all -- --check
+          cache-key: ci-workspace
 
       - name: Clippy (all features)
         run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-
-      - name: Clippy (no default features, Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
 
       - name: Test (default features)
         run: cargo test --workspace --locked --all-targets
@@ -87,27 +96,41 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --locked --all-features --no-deps
 
-      - name: Documentation (default and no default features, Linux)
+      - name: Documentation (default features, Linux)
         if: matrix.os == 'ubuntu-latest'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: |
-          cargo doc --workspace --locked --no-deps
-          cargo doc --workspace --locked --no-default-features --no-deps
+        run: cargo doc --workspace --locked --no-deps
 
-      - name: Test vaelx-audit-core feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
+  check-features:
+    name: features (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-and-db-a, db-b]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-features-${{ matrix.shard }}
+
+      - name: Test core, audit, and initial sink-dbapi feature matrices
+        if: matrix.shard == 'core-and-db-a'
         run: |
           set -euo pipefail
+          cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --no-default-features
+
           cargo test -p vaelx-audit-core --locked --no-default-features --all-targets
           cargo test -p vaelx-audit-core --locked --no-default-features --doc
           cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --all-targets
           cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --doc
 
-      - name: Test vaelx-audit feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          set -euo pipefail
           cargo test -p vaelx-audit --locked --no-default-features --all-targets
           cargo test -p vaelx-audit --locked --no-default-features --doc
           for feature in tracing hash-chain; do
@@ -121,13 +144,20 @@ jobs:
           cargo test -p vaelx-audit --locked --all-features --all-targets
           cargo test -p vaelx-audit --locked --all-features --doc
 
-      - name: Test vaelx-audit-sink-dbapi feature isolation (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          set -euo pipefail
           cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --all-targets
           cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --doc
-          for feature in sqlite postgres mysql mariadb mssql clickhouse libsql; do
+          for feature in sqlite postgres mysql; do
+            echo "::group::vaelx-audit-sink-dbapi feature $feature"
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+
+      - name: Test remaining sink-dbapi feature matrix
+        if: matrix.shard == 'db-b'
+        run: |
+          set -euo pipefail
+          for feature in mariadb mssql clickhouse libsql; do
             echo "::group::vaelx-audit-sink-dbapi feature $feature"
             cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --all-targets
             cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --doc

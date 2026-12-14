@@ -142,9 +142,10 @@ function validateReleasePolicy(tree: Node): string[] {
   }
   const jobs = mapGet(tree, "jobs");
   if (jobs?.kind !== "map") return [...errors, "release jobs must be a mapping"];
+  const expectedJobs = ["audit-and-package", "check-features", "check-workspace", "publish", "version"];
   const ids = jobs.entries.map(e => e.key).sort();
-  if (ids.join(",") !== "check,publish,version") {
-    err(`release jobs must be exactly check,publish,version, found ${ids.join(",")}`);
+  if (ids.join(",") !== expectedJobs.join(",")) {
+    err(`release jobs must be exactly ${expectedJobs.join(",")}, found ${ids.join(",")}`);
   }
   const jobOf = (id: string) => jobs.entries.find(e => e.key === id)?.value;
   for (const entry of jobs.entries) {
@@ -163,7 +164,9 @@ function validateReleasePolicy(tree: Node): string[] {
         err(`privileged job ${id} must use the strict push+tag guard`);
       }
       const needs = needsList(job).sort();
-      if (needs.join(",") !== "check,version") err(`privileged job ${id} must need exactly check and version`);
+      if (needs.join(",") !== "audit-and-package,check-features,check-workspace,version") {
+        err(`privileged job ${id} must need exactly audit-and-package,check-features,check-workspace,version`);
+      }
     }
     for (const step of seqItems(mapGet(job, "steps"))) {
       const uses = scalarValue(mapGet(step, "uses")) ?? "";
@@ -180,41 +183,81 @@ function validateReleasePolicy(tree: Node): string[] {
     }
   }
 
-  const checkJob = jobOf("check");
-  if (checkJob?.kind === "map") {
-    if (mapGet(checkJob, "if")) err("check job must run on every trigger (no if guard)");
-    const texts = runLines(checkJob);
-    const all = texts.map(t => t.text).join("\n");
-    if (mapGet(mapGet(checkJob, "permissions"), "id-token")) err("check job must not grant id-token");
-    if (!/vjs\s+\.github\/scripts\/check-action-pins\.vts/.test(all)) err("check job must run check-action-pins.vts");
-    if (!/vjs\s+\.github\/scripts\/check-msrv\.vts/.test(all)) err("check job must run check-msrv.vts");
-    if (!/vjs\s+\.github\/scripts\/test-release-gates\.vts/.test(all)) err("check job must run test-release-gates.vts");
-    if (!/cargo\s+deny\b[^\n]*\bcheck\b/.test(all) || !/cargo\s+deny\b[^\n]*--locked/.test(all)) {
-      err("check job must run locked cargo deny check");
+  const auditJob = jobOf("audit-and-package");
+  if (auditJob?.kind === "map") {
+    if (mapGet(auditJob, "if")) err("audit-and-package job must run on every trigger (no if guard)");
+    if (mapGet(mapGet(auditJob, "permissions"), "id-token")) err("audit-and-package job must not grant id-token");
+    const steps = seqItems(mapGet(auditJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-audit-tools")) {
+      err("audit-and-package job must use ./.github/actions/setup-audit-tools");
     }
-    if (!/cargo\s+audit\b/.test(all)) err("check job must run cargo audit");
-    if (!/cargo\s+audit\b[^\n]*--deny\s+yanked/.test(all)) err("check job must run cargo audit --deny yanked");
-    if (!/cargo\s+fmt\b/.test(all)) err("check job must run cargo fmt");
-    if (!/cargo\s+clippy\b/.test(all)) err("check job must run cargo clippy");
-    if (!/cargo\s+test\b/.test(all)) err("check job must run cargo test");
-    if (!/cargo\s+doc\b/.test(all)) err("check job must run cargo doc");
+    const texts = runLines(auditJob);
+    const all = texts.map(t => t.text).join("\n");
+    if (!/vjs\s+\.github\/scripts\/check-action-pins\.vts/.test(all)) err("audit-and-package must run check-action-pins.vts");
+    if (!/vjs\s+\.github\/scripts\/check-msrv\.vts/.test(all)) err("audit-and-package must run check-msrv.vts");
+    if (!/vjs\s+\.github\/scripts\/publish-plan\.vts/.test(all)) err("audit-and-package must run publish-plan.vts");
+    if (!/vjs\s+\.github\/scripts\/test-release-gates\.vts/.test(all)) err("audit-and-package must run test-release-gates.vts");
+    if (!/cargo\s+fmt\b/.test(all)) err("audit-and-package must run cargo fmt");
+    if (!/cargo\s+deny\b[^\n]*\bcheck\b/.test(all) || !/cargo\s+deny\b[^\n]*--locked/.test(all)) {
+      err("audit-and-package must run locked cargo deny check");
+    }
+    if (!/cargo\s+audit\b/.test(all)) err("audit-and-package must run cargo audit");
+    if (!/cargo\s+audit\b[^\n]*--deny\s+yanked/.test(all)) err("audit-and-package must run cargo audit --deny yanked");
     for (const pkg of PACKAGES) {
-      if (!new RegExp(`cargo\\s+package\\b[^\\n]*--locked[^\\n]*--no-verify[^\\n]*-p\\s+${pkg}`).test(all) &&
+      if (!new RegExp(`cargo\\s+package\\b[^\\n]*--locked[^\\n]*--no-verify[^\\n]*-p\\s+${pkg}(?:\\s|$)`).test(all) &&
           !new RegExp(`cargo\\s+package\\b[^\\n]*-p\\s+${pkg}[^\\n]*--locked[^\\n]*--no-verify`).test(all)) {
-        err(`check job must run cargo package --locked --no-verify -p ${pkg}`);
+        err(`audit-and-package must run cargo package --locked --no-verify -p ${pkg}`);
       }
     }
     const dry = texts.filter(t => t.text.includes("cargo publish") && t.text.includes("--dry-run"));
-    if (!dry.length) err("check job must include cargo publish --dry-run");
+    if (!dry.length) err("audit-and-package must include cargo publish --dry-run");
     for (const t of dry) {
-      if (!t.text.includes("--locked")) err("check dry-run must use --locked");
+      if (!t.text.includes("--locked")) err("audit-and-package dry-run must use --locked");
       const stepEnv = envRecord(mapGet(t.step, "env"));
-      const jobEnv = envRecord(mapGet(checkJob, "env"));
+      const jobEnv = envRecord(mapGet(auditJob, "env"));
       if ((stepEnv.CARGO_TERM_COLOR ?? jobEnv.CARGO_TERM_COLOR) !== "never") {
-        err("check dry-run must set CARGO_TERM_COLOR=never");
+        err("audit-and-package dry-run must set CARGO_TERM_COLOR=never");
       }
     }
-  } else err("missing check job");
+  } else err("missing audit-and-package job");
+
+  const workspaceJob = jobOf("check-workspace");
+  if (workspaceJob?.kind === "map") {
+    if (mapGet(workspaceJob, "if")) err("check-workspace job must run on every trigger (no if guard)");
+    if (mapGet(mapGet(workspaceJob, "permissions"), "id-token")) err("check-workspace job must not grant id-token");
+    const steps = seqItems(mapGet(workspaceJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust")) {
+      err("check-workspace job must use ./.github/actions/setup-rust");
+    }
+    const all = runLines(workspaceJob).map(t => t.text).join("\n");
+    if (!/cargo\s+clippy\b/.test(all)) err("check-workspace must run cargo clippy");
+    if (!/cargo\s+test\b/.test(all)) err("check-workspace must run cargo test");
+    if (!/cargo\s+doc\b/.test(all)) err("check-workspace must run cargo doc");
+  } else err("missing check-workspace job");
+
+  const featuresJob = jobOf("check-features");
+  if (featuresJob?.kind === "map") {
+    if (mapGet(featuresJob, "if")) err("check-features job must run on every trigger (no if guard)");
+    if (mapGet(mapGet(featuresJob, "permissions"), "id-token")) err("check-features job must not grant id-token");
+    const steps = seqItems(mapGet(featuresJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust")) {
+      err("check-features job must use ./.github/actions/setup-rust");
+    }
+    const shards = seqItems(mapGet(mapGet(mapGet(featuresJob, "strategy"), "matrix"), "shard")).map(s => scalarValue(s));
+    for (const expectedShard of ["core-and-db-a", "db-b"]) {
+      if (!shards.includes(expectedShard)) err(`check-features matrix must include shard ${expectedShard}`);
+    }
+    const all = runLines(featuresJob).map(t => t.text).join("\n");
+    if (!/cargo\s+clippy\b[^\n]*--no-default-features/.test(all)) err("check-features must run no-default-features clippy");
+    if (!/cargo\s+test\b/.test(all)) err("check-features must run cargo test");
+    if (!/cargo\s+doc\b/.test(all)) err("check-features must run cargo doc");
+    for (const pkg of PACKAGES) {
+      if (!new RegExp(`-p\\s+${pkg}\\b`).test(all)) err(`check-features must test package ${pkg}`);
+    }
+    for (const feature of ["sqlite", "postgres", "mysql", "mariadb", "mssql", "clickhouse", "libsql", "all-databases"]) {
+      if (!new RegExp(`\\b${feature}\\b`).test(all)) err(`check-features must cover sink feature ${feature}`);
+    }
+  } else err("missing check-features job");
 
   const versionJob = jobOf("version");
   if (versionJob?.kind === "map") {
@@ -268,8 +311,8 @@ function validateReleasePolicy(tree: Node): string[] {
     if (canonGuard(scalarValue(mapGet(publishJob, "if")) ?? "") !== STRICT_GUARD) {
       err("publish job must use the strict push+tag guard");
     }
-    if (needsList(publishJob).sort().join(",") !== "check,version") {
-      err("publish job must need check and version");
+    if (needsList(publishJob).sort().join(",") !== "audit-and-package,check-features,check-workspace,version") {
+      err("publish job must need version, audit-and-package, check-workspace, and check-features");
     }
     if (mapGet(publishJob, "environment")) err("publish job must not set a GitHub environment");
     if (scalarValue(mapGet(mapGet(publishJob, "permissions"), "id-token")) !== "write") {
@@ -328,8 +371,8 @@ try {
       realFiles.push(join(root, ".github/actions", name, "action.yml"));
     }
   }
-  if (realFiles.length !== 6) {
-    throw new Error(`expected 6 workflow/composite YAML files, got ${realFiles.length}`);
+  if (realFiles.length !== 7) {
+    throw new Error(`expected 7 workflow/composite YAML files, got ${realFiles.length}`);
   }
   let realPins = 0;
   const countUses = (node: Node): void => {
@@ -345,7 +388,7 @@ try {
     }
   };
   for (const f of realFiles) countUses(parseYaml(readFileSync(f, "utf8")));
-  if (realPins !== 11) throw new Error(`expected 11 external action references, got ${realPins}`);
+  if (realPins !== 15) throw new Error(`expected 15 external action references, got ${realPins}`);
   count++;
 
   // --- 2. YAML 1.2 and pin checker fixtures --------------------------------
@@ -786,10 +829,24 @@ vaelx-audit = { path = "audit", version = "${auditPin}" }
     releaseText.replaceAll(strictGuardText, "startsWith(github.ref, 'refs/tags/v')"));
   policyFails("guard weakened to push-only",
     releaseText.replaceAll(strictGuardText, "github.event_name == 'push'"));
-  policyFails("publish needs dropped", releaseText.replace("needs: [check, version]", "needs: [check]"));
+  policyFails("publish needs dropped version",
+    releaseText.replace("needs: [version, audit-and-package, check-workspace, check-features]", "needs: [audit-and-package, check-workspace, check-features]"));
+  policyFails("publish needs dropped audit-and-package",
+    releaseText.replace("needs: [version, audit-and-package, check-workspace, check-features]", "needs: [version, check-workspace, check-features]"));
+  policyFails("publish needs dropped check-workspace",
+    releaseText.replace("needs: [version, audit-and-package, check-workspace, check-features]", "needs: [version, audit-and-package, check-features]"));
+  policyFails("publish needs dropped check-features",
+    releaseText.replace("needs: [version, audit-and-package, check-workspace, check-features]", "needs: [version, audit-and-package, check-workspace]"));
   policyFails("id-token downgraded", releaseText.replace("id-token: write", "id-token: read"));
   policyFails("publish cache enabled",
-    releaseText.replace('        with:\n          cache: "false"', '        with:\n          cache: "true"'));
+    releaseText.replace(
+      '      - uses: ./.github/actions/setup-rust\n        with:\n          cache: "false"\n\n      - uses: ./.github/actions/setup-vjs\n\n      - name: Exchange the OIDC token',
+      '      - uses: ./.github/actions/setup-rust\n        with:\n          cache: "true"\n\n      - uses: ./.github/actions/setup-vjs\n\n      - name: Exchange the OIDC token',
+    ));
+  policyFails("setup-audit-tools removed",
+    releaseText.replace("- uses: ./.github/actions/setup-audit-tools", "- run: echo skip"));
+  policyFails("feature shard dropped",
+    releaseText.replace("shard: [core-and-db-a, db-b]", "shard: [core-and-db-a]"));
   policyFails("persist-credentials enabled",
     releaseText.replace("persist-credentials: false", "persist-credentials: true"));
   policyFails("real publish unlocked",
@@ -809,11 +866,11 @@ vaelx-audit = { path = "audit", version = "${auditPin}" }
   policyFails("push tag trigger widened", releaseText.replace('tags: ["v*"]', 'tags: ["*"]'));
 
   const clone = (): any => JSON.parse(JSON.stringify(releaseTree));
-  {
+  for (const preJobId of ["audit-and-package", "check-workspace", "check-features"]) {
     const tree = clone();
     const jobsNode = mapGet(tree, "jobs")!;
-    const checkNode = jobsNode.entries.find((e: any) => e.key === "check")!.value;
-    checkNode.entries.push({
+    const targetNode = jobsNode.entries.find((e: any) => e.key === preJobId)!.value;
+    targetNode.entries.push({
       key: "permissions",
       value: {
         kind: "map", line: 1,
@@ -821,7 +878,7 @@ vaelx-audit = { path = "audit", version = "${auditPin}" }
       },
       line: 1,
     });
-    if (!validateReleasePolicy(tree).length) throw new Error("AST mutation: check id-token write not rejected");
+    if (!validateReleasePolicy(tree).length) throw new Error(`AST mutation: ${preJobId} id-token write not rejected`);
     count++;
   }
 

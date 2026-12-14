@@ -37,15 +37,16 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  # Runs on both triggers. On workflow_dispatch this job is the whole release:
-  # checks and dry runs/packaging only, never a real publish.
-  check:
-    name: pre-publish checks
+  # Runs on both triggers. On workflow_dispatch the pre-publish check jobs are
+  # the whole release: checks and dry runs/packaging only, never a real publish.
+  audit-and-package:
+    name: audit, gates, and package preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,91 +54,32 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release
+          cache-key: ci-linux
 
       - uses: ./.github/actions/setup-vjs
+
+      - uses: ./.github/actions/setup-audit-tools
+        with:
+          tools: both
 
       - name: Configure temporary directory
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
-      - name: Check all action pins, MSRV, and release gate fixtures
+      - name: Check all action pins, MSRV, publish plan, and release gate fixtures
         run: |
           vjs .github/scripts/check-action-pins.vts
           vjs .github/scripts/check-msrv.vts
+          vjs .github/scripts/publish-plan.vts
           vjs .github/scripts/test-release-gates.vts
 
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: |
-          cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-          cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
-
-      - name: Test vaelx-audit-core feature matrix
-        run: |
-          set -euo pipefail
-          cargo test -p vaelx-audit-core --locked --no-default-features --all-targets
-          cargo test -p vaelx-audit-core --locked --no-default-features --doc
-          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --all-targets
-          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --doc
-
-      - name: Test vaelx-audit feature matrix
-        run: |
-          set -euo pipefail
-          cargo test -p vaelx-audit --locked --no-default-features --all-targets
-          cargo test -p vaelx-audit --locked --no-default-features --doc
-          for feature in tracing hash-chain; do
-            echo "::group::vaelx-audit feature $feature"
-            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --all-targets
-            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --doc
-            echo "::endgroup::"
-          done
-          cargo test -p vaelx-audit --locked --all-targets
-          cargo test -p vaelx-audit --locked --doc
-          cargo test -p vaelx-audit --locked --all-features --all-targets
-          cargo test -p vaelx-audit --locked --all-features --doc
-
-      - name: Test vaelx-audit-sink-dbapi feature matrix
-        run: |
-          set -euo pipefail
-          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --all-targets
-          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --doc
-          for feature in sqlite postgres mysql mariadb mssql clickhouse libsql; do
-            echo "::group::vaelx-audit-sink-dbapi feature $feature"
-            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --all-targets
-            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --doc
-            echo "::endgroup::"
-          done
-          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --all-targets
-          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --doc
-
-      - name: Workspace tests and doc tests
-        run: |
-          cargo test --workspace --locked --all-targets
-          cargo test --workspace --locked --all-targets --all-features
-          cargo test --workspace --locked --doc
-          cargo test --workspace --locked --doc --all-features
-
-      - name: Documentation
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: |
-          cargo doc --workspace --locked --no-deps
-          cargo doc --workspace --locked --no-default-features --no-deps
-          cargo doc --workspace --locked --all-features --no-deps
-
-      - name: Install cargo-deny 0.20.2
-        run: cargo install cargo-deny --version 0.20.2 --locked
-
       - name: Check advisories, licences, bans, and sources
         run: cargo deny --locked check
 
-      - name: Install cargo-audit 0.22.2
-        run: cargo install cargo-audit --version 0.22.2 --locked
-
       # `cargo audit` reads no config file; keep this `--ignore` list
-      # synchronized with `deny.toml` and drop entries once resolved.
+      # synchronized with `deny.toml` and `audit.yml` and drop entries once resolved.
       - name: Check the lockfile against the advisory database
         run: cargo audit --deny yanked --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0555 --ignore RUSTSEC-2024-0436
 
@@ -175,6 +117,100 @@ jobs:
           cargo package --locked --no-verify -p vaelx-audit-sink-dbapi > "$scratch/output" 2>&1 || status=$?
           check_upper_package vaelx-audit-sink-dbapi "$status"
 
+  check-workspace:
+    name: workspace clippy, tests, and docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+
+      - name: Workspace tests and doc tests
+        run: |
+          cargo test --workspace --locked --all-targets
+          cargo test --workspace --locked --all-targets --all-features
+          cargo test --workspace --locked --doc
+          cargo test --workspace --locked --doc --all-features
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --workspace --locked --no-deps
+          cargo doc --workspace --locked --no-deps --all-features
+
+  check-features:
+    name: feature matrix (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-and-db-a, db-b]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-features-${{ matrix.shard }}
+
+      - name: Test core, audit, and initial sink-dbapi feature matrices
+        if: matrix.shard == 'core-and-db-a'
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --no-default-features
+
+          cargo test -p vaelx-audit-core --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit-core --locked --no-default-features --doc
+          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --all-targets
+          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --doc
+
+          cargo test -p vaelx-audit --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit --locked --no-default-features --doc
+          for feature in tracing hash-chain; do
+            echo "::group::vaelx-audit feature $feature"
+            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+          cargo test -p vaelx-audit --locked --all-targets
+          cargo test -p vaelx-audit --locked --doc
+          cargo test -p vaelx-audit --locked --all-features --all-targets
+          cargo test -p vaelx-audit --locked --all-features --doc
+
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --doc
+          for feature in sqlite postgres mysql; do
+            echo "::group::vaelx-audit-sink-dbapi feature $feature"
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+
+      - name: Test remaining sink-dbapi feature matrix
+        if: matrix.shard == 'db-b'
+        run: |
+          set -euo pipefail
+          for feature in mariadb mssql clickhouse libsql; do
+            echo "::group::vaelx-audit-sink-dbapi feature $feature"
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --all-targets
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --doc
+
   version:
     name: tag matches the crate versions
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -190,7 +226,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: version
+          cache: "false"
 
       - uses: ./.github/actions/setup-vjs
 
@@ -224,7 +260,7 @@ jobs:
   publish:
     name: publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
+    needs: [version, audit-and-package, check-workspace, check-features]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # No GitHub environment, deliberately. The trusted publisher stored on
