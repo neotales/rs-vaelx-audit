@@ -1,5 +1,27 @@
 name: release
 
+# Publishing is driven by a tag, never by a branch or workflow_dispatch. The tag
+# must equal `v` plus the shared version in every publishable manifest and
+# `[workspace.dependencies]`, so what ran is a thing that can be named.
+#
+# Trusted publishing: the publish job asks crates.io for a short-lived token
+# over OIDC. There is no CARGO_REGISTRY_TOKEN secret in this repository.
+# crates.io cannot bootstrap a crate this way. The first publish of each new
+# crate is manual, in dependency order, through ~/work/rs/publish.sh. See
+# RELEASE.md.
+#
+# The publish job sets no GitHub environment on purpose. The trusted publisher
+# saved on crates.io for this organisation has an empty environment, and
+# crates.io compares that field with the job's, so an environment on either side
+# alone fails the token exchange.
+#
+# The publish job builds the clean tag with `cache: "false"`, packages each
+# crate in dependency order with `--locked --no-verify`, and probes the sparse
+# index (`https://index.crates.io/va/el/<crate>`) before uploading. Only one
+# exact, non-yanked matching SHA-256 permits skipping an upload; after upload,
+# bounded sparse-index polling must verify that exact archive before advancing
+# to the next dependent crate.
+
 on:
   push:
     tags: ["v*"]
@@ -15,119 +37,389 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
 
 jobs:
+  # Runs on both triggers. On workflow_dispatch this job is the whole release:
+  # checks and dry runs/packaging only, never a real publish.
   check:
     name: pre-publish checks
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release
 
+      - uses: ./.github/actions/setup-vjs
+
+      - name: Configure temporary directory
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Check all action pins, MSRV, and release gate fixtures
+        run: |
+          vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/check-msrv.vts
+          vjs .github/scripts/test-release-gates.vts
+
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --all-targets --all-features
+      - name: Test vaelx-audit-core feature matrix
+        run: |
+          set -euo pipefail
+          cargo test -p vaelx-audit-core --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit-core --locked --no-default-features --doc
+          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --all-targets
+          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --doc
 
-      - name: Doc tests
-        run: cargo test --workspace --doc --all-features
+      - name: Test vaelx-audit feature matrix
+        run: |
+          set -euo pipefail
+          cargo test -p vaelx-audit --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit --locked --no-default-features --doc
+          for feature in tracing hash-chain; do
+            echo "::group::vaelx-audit feature $feature"
+            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+          cargo test -p vaelx-audit --locked --all-targets
+          cargo test -p vaelx-audit --locked --doc
+          cargo test -p vaelx-audit --locked --all-features --all-targets
+          cargo test -p vaelx-audit --locked --all-features --doc
 
-      - name: Package leaf crate without publishing
-        run: cargo publish -p vaelx-audit-core --dry-run --locked
+      - name: Test vaelx-audit-sink-dbapi feature matrix
+        run: |
+          set -euo pipefail
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --doc
+          for feature in sqlite postgres mysql mariadb mssql clickhouse libsql; do
+            echo "::group::vaelx-audit-sink-dbapi feature $feature"
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --all-targets
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --doc
+
+      - name: Workspace tests and doc tests
+        run: |
+          cargo test --workspace --locked --all-targets
+          cargo test --workspace --locked --all-targets --all-features
+          cargo test --workspace --locked --doc
+          cargo test --workspace --locked --doc --all-features
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --workspace --locked --no-deps
+          cargo doc --workspace --locked --no-default-features --no-deps
+          cargo doc --workspace --locked --all-features --no-deps
+
+      - name: Install cargo-deny 0.20.2
+        run: cargo install cargo-deny --version 0.20.2 --locked
+
+      - name: Check advisories, licences, bans, and sources
+        run: cargo deny --locked check
+
+      - name: Install cargo-audit 0.22.2
+        run: cargo install cargo-audit --version 0.22.2 --locked
+
+      # `cargo audit` reads no config file; keep this `--ignore` list
+      # synchronized with `deny.toml` and drop entries once resolved.
+      - name: Check the lockfile against the advisory database
+        run: cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0555 --ignore RUSTSEC-2024-0436
+
+      - name: Package without publishing
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          cargo publish --dry-run --locked -p vaelx-audit-core
+          cargo package --locked --no-verify -p vaelx-audit-core
+          cargo package --locked --no-verify -p vaelx-audit
+          cargo package --locked --no-verify -p vaelx-audit-sink-dbapi
 
   version:
     name: tag matches the crate versions
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-vjs
-
-      - name: Compare the tag with all crate manifests
-        env:
-          TAG: ${{ github.ref_name }}
-        run: vjs .github/scripts/check-release-version.vts
-
-  publish:
-    name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release-publish
+          cache-key: version
+
+      - uses: ./.github/actions/setup-vjs
+
+      - name: Configure temporary directory
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Verify the annotated tag points at this commit on the dev lineage
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_type=$(git cat-file -t "refs/tags/$TAG")
+          if [ "$tag_type" != "tag" ]; then
+            echo "::error::refs/tags/$TAG is a $tag_type, not an annotated tag"
+            exit 1
+          fi
+          tagged_commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [ "$tagged_commit" != "$GITHUB_SHA" ]; then
+            echo "::error::refs/tags/$TAG points at $tagged_commit, not $GITHUB_SHA"
+            exit 1
+          fi
+          git fetch --no-tags origin dev
+          git merge-base --is-ancestor "${GITHUB_SHA}" "origin/dev"
+
+      - name: Compare the tag with all crate manifests and workspace dependencies
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: vjs .github/scripts/check-release-tag.vts
+
+  publish:
+    name: publish to crates.io
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # No GitHub environment, deliberately. The trusted publisher stored on
+    # crates.io for this organisation has an empty environment, and crates.io
+    # compares that field with the job's. Setting `environment: release` here
+    # makes the OIDC token exchange fail with no other symptom. If someone ever
+    # does set an environment name on crates.io, this job must set that exact
+    # name. See RELEASE.md.
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No cache restore or save in this job: it holds the OIDC permission,
+      # and a restored build cache must never feed the publish build.
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
 
       - uses: ./.github/actions/setup-vjs
 
       - name: Exchange the OIDC token for a crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        env:
+          TMPDIR: ${{ runner.temp }}
 
-      - name: Publish all crates in topological order
+      # One exchange covers every crate whose trusted publisher matches
+      # release.yml and an empty environment. Publish in dependency order.
+      # A workflow re-run exchanges a fresh OIDC token. Already-published
+      # versions are provenance-checked and skipped; never delete or move tags.
+      - name: Publish every crate in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          TMPDIR: ${{ runner.temp }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
-          version_of() {
-            MANIFEST_PATH="$1" vjs .github/scripts/crate-version.vts
+          scratch=$(mktemp -d)
+          active_package="" active_version="" active_digest="unavailable" commit_sha="unavailable"
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ] && [ -n "$active_package" ]; then
+              summary "status=FAILED package=$active_package version=$active_version commit=$commit_sha sha256=$active_digest"
+            fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          vjs .github/scripts/publish-plan.vts > "$scratch/plan"
+          mapfile -t plan < "$scratch/plan"
+          commit_sha=$(git rev-parse HEAD)
+          : > "$scratch/verified"
+
+          summary() {
+            printf '%s\n' "$1"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; fi
           }
 
-          registry_has() {
-            local crate="$1" version="$2" code
-            code=$(curl -sS -o /dev/null -w '%{http_code}' \
-              -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
-            [ "$code" = "200" ]
+          sibling_lag() {
+            RELEASE_CLASSIFY_FILE="$scratch/output" RELEASE_PACKAGE="$package" \
+              RELEASE_STATUS="$1" RELEASE_COMMAND="$2" RELEASE_VERIFIED_FILE="$scratch/verified" \
+              vjs .github/scripts/publish-plan.vts
+          }
+
+          verify_index() {
+            local fetch_status=0 code result
+            code=$(curl --proto '=https' --tlsv1.2 -sS --connect-timeout 15 --max-time 60 -o "$scratch/index" -w '%{http_code}' \
+              "https://index.crates.io/va/el/$package") || fetch_status=$?
+            if [ "$fetch_status" -ne 0 ]; then
+              echo "::error::sparse-index fetch failed for $package"
+              return 1
+            fi
+            case "$code" in
+              200) ;;
+              404) : > "$scratch/index" ;;
+              *) echo "::error::sparse-index transport failed (HTTP $code)"; return 1 ;;
+            esac
+            result=0
+            INDEX_PATH="$scratch/index" PACKAGE="$package" VERSION="$version" \
+              SPARSE_HTTP_STATUS="$code" \
+              CHECKSUM="$local_sha256" INDEX_ALLOW_ABSENT=1 \
+              vjs .github/scripts/verify-sparse-index.vts || result=$?
+            return "$result"
+          }
+
+          await_index() {
+            local probe result
+            for probe in $(seq 1 20); do
+              result=0
+              verify_index || result=$?
+              case "$result" in
+                0) return 0 ;;
+                3) sleep 20 ;;
+                *) return 1 ;;
+              esac
+            done
+            echo "::error::sparse-index propagation timed out for $package $version"
+            return 1
+          }
+
+          verify_predecessors() {
+            local dependency package version local_sha256 result
+            while IFS= read -r dependency; do
+              [ -n "$dependency" ] || return 1
+              IFS=$'\t' read -r package version local_sha256 < "$scratch/digest-$dependency"
+              [ "$package" = "$dependency" ] || return 1
+              result=0
+              verify_index || result=$?
+              [ "$result" -eq 0 ] || return 1
+            done <<< "$1"
           }
 
           publish_crate() {
             local package="$1" manifest="$2"
-            local version attempt output status
-            version=$(version_of "$manifest")
-            if registry_has "$package" "$version"; then
-              echo "$package $version is already on crates.io"
-              return 0
-            fi
-            for attempt in $(seq 1 15); do
+            local version="$3"
+            local attempt output status local_sha256 index_status retryable dependencies
+            : > "$scratch/index"
+            for attempt in $(seq 1 20); do
+              status=0
+              CARGO_TERM_COLOR=never cargo package -p "$package" --locked --no-verify > "$scratch/output" 2>&1 || status=$?
+              cat "$scratch/output"
+              [ "$status" -ne 0 ] || break
+              dependencies=$(sibling_lag "$status" package) || dependencies=""
+              if [ -z "$dependencies" ] || [ "$attempt" -eq 20 ]; then
+                echo "::error::package failed for $package"
+                return 1
+              fi
+              sleep 20
+              verify_predecessors "$dependencies" || { echo "::error::predecessor verification failed"; return 1; }
+            done
+            local_sha256=$(sha256sum "target/package/$package-$version.crate" | cut -d ' ' -f 1)
+            active_digest="$local_sha256"
+            index_status=0
+            verify_index || index_status=$?
+            case "$index_status" in
+              0) summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"; printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"; return 0 ;;
+              3) ;;
+              *) return 1 ;;
+            esac
+            for attempt in $(seq 1 20); do
               set +e
-              output=$(cargo publish -p "$package" --locked 2>&1)
+              output=$(CARGO_TERM_COLOR=never cargo publish -p "$package" --locked --no-verify 2>&1)
               status=$?
               set -e
               printf '%s\n' "$output"
               if [ "$status" -eq 0 ]; then
+                await_index || return 1
+                summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"
+                printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"
                 return 0
               fi
               if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
+                await_index || return 1
+                summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"
+                printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"
                 return 0
               fi
-              if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
-                || printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
+              # Only an unpublished workspace sibling at this exact version is
+              # index lag. An unpublished external crate, a wrong requirement,
+              # or a build/tarball failure must stop the run, not retry 20 times.
+              printf '%s\n' "$output" > "$scratch/output"
+              retryable=0
+              dependencies=$(sibling_lag "$status" publish) || dependencies=""
+              if [ -n "$dependencies" ]; then
+                retryable=1
+              fi
+              if [ "$retryable" -eq 0 ] && [ "$status" -eq 101 ] &&
+                printf '%s\n' "$output" | grep -Eq '^error: failed to publish to registry at https://crates\.io([/[:space:]]|$)' &&
+                printf '%s\n' "$output" | grep -Eq '^[[:space:]]*failed to get a 200 OK response, got 429([[:space:]]|$)'; then
+                retryable=1
+              fi
+              if [ "$retryable" -eq 1 ]; then
+                [ "$attempt" -lt 20 ] || { echo "::error::publish retry limit reached"; return 1; }
                 sleep 20
+                index_status=0
+                verify_index || index_status=$?
+                case "$index_status" in
+                  0) summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"; printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"; return 0 ;;
+                  3) if [ -n "$dependencies" ]; then
+                       verify_predecessors "$dependencies" || { echo "::error::predecessor verification failed"; return 1; }
+                       index_status=0
+                       verify_index || index_status=$?
+                       case "$index_status" in
+                         0) summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"; printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"; return 0 ;;
+                         3) ;;
+                         *) echo "::error::index reprobe failed for $package"; return 1 ;;
+                       esac
+                     fi ;;
+                  *) echo "::error::index reprobe failed for $package"; return 1 ;;
+                esac
                 continue
               fi
+              # An upload can succeed even when its response is lost. Do not
+              # replay it: only registry identity establishes completion.
+              if printf '%s\n' "$output" | grep -Eq '^error: failed to publish to registry at https://crates\.io([/[:space:]]|$)' &&
+                printf '%s\n' "$output" | grep -Eiq '^[[:space:]]*(caused by:[[:space:]]*)?(error sending request|operation timed out|connection reset by peer)([[:space:]:.(]|$)'; then
+                await_index || return 1
+                summary "status=VERIFIED package=$package version=$version commit=$commit_sha sha256=$local_sha256"
+                printf '%s\t%s\t%s\n' "$package" "$version" "$local_sha256" > "$scratch/digest-$package"
+                return 0
+              fi
+              echo "::error::publish failed for $package (exit $status)"
               return 1
             done
+            echo "publish of $package did not succeed after retries"
             return 1
           }
 
-          publish_crate vaelx-audit-core audit-core/Cargo.toml
-          publish_crate vaelx-audit audit/Cargo.toml
-          publish_crate vaelx-audit-sink-dbapi audit-sink-dbapi/Cargo.toml
+          for row in "${plan[@]}"; do
+            IFS=$'\t' read -r package manifest_dir <<< "$row"
+            version=$(MANIFEST_PATH="$manifest_dir/Cargo.toml" vjs .github/scripts/manifest-version.vts)
+            active_package="$package" active_version="$version" active_digest="unavailable"
+            publish_crate "$package" "$manifest_dir/Cargo.toml" "$version"
+            printf '%s\n' "$package" >> "$scratch/verified"
+            active_package=""
+          done

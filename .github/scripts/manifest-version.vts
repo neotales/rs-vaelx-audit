@@ -1,0 +1,21 @@
+// Print package.version from the workspace manifest specified by MANIFEST_PATH.
+import { resolve } from "node:path";
+import process from "node:process";
+import { workspaceMetadata } from "./lib/workspace-metadata.vts";
+
+try {
+  const manifestPath = process.env.MANIFEST_PATH ?? "";
+  if (!manifestPath) {
+    throw new Error("MANIFEST_PATH environment variable is required");
+  }
+  const target = resolve(manifestPath);
+  const ws = workspaceMetadata();
+  const pkg = ws.packages.find((entry) => entry.manifest_path === target);
+  if (!pkg) {
+    throw new Error(`${manifestPath} is not a publishable workspace manifest`);
+  }
+  console.log(pkg.version);
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}

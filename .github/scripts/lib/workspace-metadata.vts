@@ -1,0 +1,335 @@
+// Canonical Cargo metadata and workspace release-gate validation.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { execSync } from "vael:exec";
+
+export const PACKAGES: readonly string[] = [
+  "vaelx-audit-core",
+  "vaelx-audit",
+  "vaelx-audit-sink-dbapi",
+];
+
+export const PACKAGE_DIRS: Readonly<Record<string, string>> = {
+  "vaelx-audit-core": "audit-core",
+  "vaelx-audit": "audit",
+  "vaelx-audit-sink-dbapi": "audit-sink-dbapi",
+};
+
+export const EXPECTED_MSRV = "1.100";
+
+export const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+const NO_MATCHING = /no matching package named `([^`]+)` found/g;
+const SELECT_VERSION =
+  /failed to select a version for the requirement `([^`=<>~^ ]+)\s*(?:[=<>~^]+)\s*([^`]+)`/g;
+const ANSI = /\x1b\[[0-9;]*m/g;
+const ERROR_LINE = /^error(?:\[E[0-9]+\])?: (.+)$/gm;
+
+export interface MetadataDependency {
+  readonly name?: unknown;
+  readonly kind?: unknown;
+  readonly req?: unknown;
+  readonly path?: unknown;
+}
+
+export interface ValidatedPackage {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly rust_version: string;
+  readonly manifest_path: string;
+  readonly manifest_dir: string;
+}
+
+export interface ValidatedWorkspace {
+  readonly version: string;
+  readonly packages: readonly ValidatedPackage[];
+  readonly versions: Readonly<Record<string, string>>;
+}
+
+function stripTomlComment(line: string): string {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]!;
+    if (quote === '"' && c === "\\") { i++; continue; }
+    if (quote && c === quote) { quote = ""; continue; }
+    if (!quote && (c === '"' || c === "'")) { quote = c; continue; }
+    if (!quote && c === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+/** Validate `[workspace.dependencies]` sibling pins in root Cargo.toml against `expectedVersion`. */
+export function validateRootWorkspaceDependencies(tomlText: string, expectedVersion: string): void {
+  const lines = tomlText.replace(/\r\n?/g, "\n").split("\n");
+  let section = "";
+  const found = new Map<string, string>();
+  for (let i = 0; i < lines.length; i++) {
+    const clean = stripTomlComment(lines[i]!).trim();
+    if (!clean) continue;
+    const header = /^\[([^\[\]]+)\]$/.exec(clean);
+    if (header) {
+      section = header[1]!.trim();
+      continue;
+    }
+    if (section === "workspace.dependencies") {
+      const assign = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(clean);
+      if (!assign) continue;
+      const key = assign[1]!;
+      if (!PACKAGES.includes(key)) continue;
+      let rhs = assign[2]!.trim();
+      while (rhs.startsWith("{") && !rhs.endsWith("}") && i + 1 < lines.length) {
+        i++;
+        rhs += " " + stripTomlComment(lines[i]!).trim();
+      }
+      if (rhs.startsWith('"') || rhs.startsWith("'")) {
+        const strMatch = /^(?:"([^"]+)"|'([^']+)')$/.exec(rhs);
+        if (!strMatch) throw new Error(`[workspace.dependencies].${key} has invalid version string`);
+        found.set(key, strMatch[1] ?? strMatch[2] ?? "");
+      } else if (rhs.startsWith("{") && rhs.endsWith("}")) {
+        const verMatch = /(?:^|[{,\s])version\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+        if (!verMatch) {
+          throw new Error(`[workspace.dependencies].${key} must declare a version pin matching ${expectedVersion}`);
+        }
+        found.set(key, verMatch[1] ?? verMatch[2] ?? "");
+      } else {
+        throw new Error(`[workspace.dependencies].${key} has unsupported dependency format`);
+      }
+    } else if (section.startsWith("workspace.dependencies.")) {
+      const key = section.slice("workspace.dependencies.".length).trim();
+      if (!PACKAGES.includes(key)) continue;
+      const verAssign = /^version\s*=\s*(?:"([^"]*)"|'([^']*)')$/.exec(clean);
+      if (verAssign) found.set(key, verAssign[1] ?? verAssign[2] ?? "");
+    }
+  }
+  for (const required of ["vaelx-audit-core", "vaelx-audit"]) {
+    if (!found.has(required)) {
+      throw new Error(`[workspace.dependencies] must declare ${required}`);
+    }
+  }
+  for (const [name, rawPin] of found.entries()) {
+    const match = /^(?:\^|=)?(.+)$/.exec(rawPin.trim());
+    if (!match || match[1] !== expectedVersion) {
+      throw new Error(
+        `[workspace.dependencies].${name} pin "${rawPin}" does not match crate version ${expectedVersion}`,
+      );
+    }
+  }
+}
+
+/** Validate raw `cargo metadata --no-deps --format-version 1 --locked` JSON. */
+export function validateWorkspaceMetadata(
+  data: unknown,
+  rootDir = resolve("."),
+  rootManifestText?: string,
+): ValidatedWorkspace {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("cargo metadata must be an object");
+  }
+  const obj = data as { packages?: unknown; workspace_members?: unknown };
+  if (!Array.isArray(obj.packages) || !Array.isArray(obj.workspace_members)) {
+    throw new Error("cargo metadata must include packages and workspace_members arrays");
+  }
+  if (obj.workspace_members.length !== PACKAGES.length ||
+      obj.workspace_members.some((id) => typeof id !== "string") ||
+      new Set(obj.workspace_members).size !== PACKAGES.length) {
+    throw new Error(`cargo metadata must list exactly ${PACKAGES.length} unique workspace_members`);
+  }
+  const members = new Set(obj.workspace_members as string[]);
+  if (obj.packages.length !== PACKAGES.length) {
+    throw new Error(`cargo metadata must contain exactly ${PACKAGES.length} packages`);
+  }
+
+  const byName = new Map<string, Record<string, unknown>>();
+  for (const raw of obj.packages) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("invalid package entry in cargo metadata");
+    }
+    const pkg = raw as Record<string, unknown>;
+    if (typeof pkg.id !== "string" || !members.has(pkg.id)) {
+      throw new Error("package is missing a matching workspace_members id");
+    }
+    if (typeof pkg.name !== "string" || !PACKAGES.includes(pkg.name)) {
+      throw new Error(`unexpected workspace package ${String(pkg.name)}`);
+    }
+    if (byName.has(pkg.name)) {
+      throw new Error(`duplicate workspace package ${pkg.name}`);
+    }
+    byName.set(pkg.name, pkg);
+  }
+  if (byName.size !== PACKAGES.length) {
+    throw new Error("workspace is missing one or more required publishable packages");
+  }
+
+  const ordered: ValidatedPackage[] = [];
+  const versions: Record<string, string> = {};
+  let sharedVersion = "";
+  const positions = new Map(PACKAGES.map((name, idx) => [name, idx]));
+
+  for (const name of PACKAGES) {
+    const pkg = byName.get(name)!;
+    const publish = pkg.publish;
+    if (publish !== null && publish !== undefined && (!Array.isArray(publish) || publish.length === 0)) {
+      throw new Error(`package ${name} must be publishable`);
+    }
+    const manifestDir = PACKAGE_DIRS[name]!;
+    const expectedManifest = resolve(rootDir, manifestDir, "Cargo.toml");
+    if (pkg.manifest_path !== expectedManifest) {
+      throw new Error(`${name} manifest_path must be ${expectedManifest}`);
+    }
+    if (pkg.rust_version !== EXPECTED_MSRV) {
+      throw new Error(`${name} must declare rust-version = "${EXPECTED_MSRV}", found ${String(pkg.rust_version)}`);
+    }
+    const version = pkg.version;
+    if (typeof version !== "string" || SEMVER_RE.exec(version)?.[0] !== version) {
+      throw new Error(`${name} version must be strict SemVer 2.0.0`);
+    }
+    if (!sharedVersion) sharedVersion = version;
+    else if (version !== sharedVersion) {
+      throw new Error(`crate version mismatch: ${name} is ${version}, expected ${sharedVersion}`);
+    }
+    versions[name] = version;
+    ordered.push({
+      id: pkg.id as string,
+      name,
+      version,
+      rust_version: EXPECTED_MSRV,
+      manifest_path: expectedManifest,
+      manifest_dir: manifestDir,
+    });
+  }
+
+  // Verify topological order and sibling dependency version pins across all dependency kinds.
+  for (const name of PACKAGES) {
+    const pkg = byName.get(name)!;
+    const position = positions.get(name)!;
+    const deps = Array.isArray(pkg.dependencies) ? (pkg.dependencies as MetadataDependency[]) : [];
+    for (const dep of deps) {
+      if (typeof dep.name !== "string" || !positions.has(dep.name)) continue;
+      const depPos = positions.get(dep.name)!;
+      if (depPos >= position) {
+        throw new Error(
+          `${name} has a forward or self ${String(dep.kind ?? "normal")} dependency on ${dep.name}`,
+        );
+      }
+      if (typeof dep.req !== "string") {
+        throw new Error(`${name} sibling dependency ${dep.name} is missing a version requirement`);
+      }
+      const reqMatch = /^(?:\^|=)?(.+)$/.exec(dep.req.trim());
+      if (!reqMatch || reqMatch[1] !== sharedVersion) {
+        throw new Error(
+          `${name} sibling dependency ${dep.name} requirement "${dep.req}" does not match ${sharedVersion}`,
+        );
+      }
+      if (typeof dep.path !== "string" || resolve(dep.path) !== resolve(rootDir, PACKAGE_DIRS[dep.name]!)) {
+        throw new Error(`${name} sibling dependency ${dep.name} must point to workspace path ${PACKAGE_DIRS[dep.name]}`);
+      }
+    }
+  }
+
+  if (rootManifestText !== undefined) {
+    validateRootWorkspaceDependencies(rootManifestText, sharedVersion);
+  }
+
+  return { version: sharedVersion, packages: ordered, versions };
+}
+
+/** Run locked `cargo metadata` and validate the full workspace contract. */
+export function workspaceMetadata(rootDir = resolve(".")): ValidatedWorkspace {
+  const result = execSync(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+    { cwd: rootDir, stdout: "piped", stderr: "piped" },
+  );
+  if (!result.success) {
+    throw new Error(`locked cargo metadata failed: ${result.errorText()}`);
+  }
+  const rootManifestText = readFileSync(resolve(rootDir, "Cargo.toml"), "utf8");
+  return validateWorkspaceMetadata(JSON.parse(result.text()), rootDir, rootManifestText);
+}
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI, "");
+}
+
+export function normalizeRequirement(text: string): string {
+  const value = text.trim().replace(/^"+|"+$/g, "").trim();
+  return value.replace(/^[=<>~^]+\s*/, "");
+}
+
+export function classify(
+  rawOutput: string,
+  status: number,
+  packageName: string,
+  versions: Readonly<Record<string, string>>,
+): [boolean, string] {
+  if (status === 0) {
+    return [true, "packaged and verified"];
+  }
+
+  const output = stripAnsi(rawOutput);
+  const expected = versions[packageName];
+  if (expected === undefined) {
+    return [false, `${packageName} is not a workspace package`];
+  }
+  if (output.includes("failed to verify package tarball")) {
+    return [false, "tarball verification failed"];
+  }
+  if (!output.includes("error: failed to prepare local package for uploading")) {
+    return [false, "unexpected cargo publish failure"];
+  }
+  if (!output.includes("location searched: crates.io index")) {
+    return [false, "failure was not an unpublished crates.io resolution"];
+  }
+
+  const names: string[] = [];
+  for (const match of output.matchAll(NO_MATCHING)) {
+    if (match[1] !== undefined) names.push(match[1]);
+  }
+  const requirements: Array<[string, string]> = [];
+  for (const match of output.matchAll(SELECT_VERSION)) {
+    if (match[1] !== undefined && match[2] !== undefined) {
+      requirements.push([match[1], match[2]]);
+    }
+  }
+  if (names.length === 0 && requirements.length === 0) {
+    return [false, "no internal dependency named in the resolution failure"];
+  }
+
+  for (const name of names) {
+    const depVersion = versions[name];
+    if (depVersion === undefined) {
+      return [false, `unpublished dependency \`${name}\` is not a workspace package`];
+    }
+    if (depVersion !== expected) {
+      return [false, `workspace dependency \`${name}\` is ${depVersion}, but ${packageName} is ${expected}`];
+    }
+  }
+
+  for (const [name, requirement] of requirements) {
+    const depVersion = versions[name];
+    if (depVersion === undefined) {
+      return [false, `version conflict for external package \`${name}\``];
+    }
+    if (depVersion !== expected) {
+      return [false, `workspace dependency \`${name}\` is ${depVersion}, but ${packageName} is ${expected}`];
+    }
+    if (normalizeRequirement(requirement) !== expected) {
+      return [false, `\`${name}\` requirement is ${requirement.trim()}, not the shared ${expected}`];
+    }
+  }
+
+  const wrappers = [
+    "failed to prepare local package for uploading",
+    "failed to get",
+    "failed to select a version for the requirement",
+    "no matching package named",
+  ];
+  for (const match of output.matchAll(ERROR_LINE)) {
+    const message = match[1] ?? "";
+    if (wrappers.some((prefix) => message.startsWith(prefix))) continue;
+    return [false, `unexpected error line: ${message}`];
+  }
+
+  return [true, "expected unpublished workspace dependency"];
+}

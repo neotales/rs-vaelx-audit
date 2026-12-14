@@ -1,7 +1,18 @@
 name: ci
 
+# Multi-crate workspace: vaelx-audit-core -> vaelx-audit -> vaelx-audit-sink-dbapi.
+# Every Cargo command that resolves dependencies uses --locked, so CI tests
+# the committed Cargo.lock rather than a silently re-resolved graph.
+# `--all-targets` does not run doctests, so doctests are a separate --doc pass.
+# VaelJS is a Linux amd64 binary, so setup-vjs runs only in Linux jobs; the
+# per-crate isolated feature lanes run on Linux and the three-OS matrix covers
+# the default and all-features workspace surfaces everywhere.
+
 on:
   push:
+    # Every branch, not only the default one: a branch filter hides a failure
+    # until the work lands. No path filter either, because a change to a README
+    # can still be the change that breaks the build.
     branches:
       - "**"
   pull_request:
@@ -17,39 +28,113 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
 
 jobs:
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci
 
+      - uses: ./.github/actions/setup-vjs
+        if: matrix.os == 'ubuntu-latest'
+
+      - name: Check action pins, MSRV, and release gates (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/check-msrv.vts
+          vjs .github/scripts/test-release-gates.vts
+
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --all-targets --all-features
+      - name: Clippy (no default features, Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
 
-      - name: Doc tests
-        run: cargo test --workspace --doc --all-features
+      - name: Test (default features)
+        run: cargo test --workspace --locked --all-targets
 
-      - name: Documentation
+      - name: Test (all features)
+        run: cargo test --workspace --locked --all-targets --all-features
+
+      - name: Doc tests (default features)
+        run: cargo test --workspace --locked --doc
+
+      - name: Doc tests (all features)
+        run: cargo test --workspace --locked --doc --all-features
+
+      - name: Documentation (all features)
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --locked --all-features --no-deps
+
+      - name: Documentation (default and no default features, Linux)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --workspace --locked --no-deps
+          cargo doc --workspace --locked --no-default-features --no-deps
+
+      - name: Test vaelx-audit-core feature isolation (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          cargo test -p vaelx-audit-core --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit-core --locked --no-default-features --doc
+          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --all-targets
+          cargo test -p vaelx-audit-core --locked --no-default-features --features tracing --doc
+
+      - name: Test vaelx-audit feature isolation (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          cargo test -p vaelx-audit --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit --locked --no-default-features --doc
+          for feature in tracing hash-chain; do
+            echo "::group::vaelx-audit feature $feature"
+            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+          cargo test -p vaelx-audit --locked --all-targets
+          cargo test -p vaelx-audit --locked --doc
+          cargo test -p vaelx-audit --locked --all-features --all-targets
+          cargo test -p vaelx-audit --locked --all-features --doc
+
+      - name: Test vaelx-audit-sink-dbapi feature isolation (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --all-targets
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --doc
+          for feature in sqlite postgres mysql mariadb mssql clickhouse libsql; do
+            echo "::group::vaelx-audit-sink-dbapi feature $feature"
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --all-targets
+            cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --all-targets
+          cargo test -p vaelx-audit-sink-dbapi --locked --no-default-features --features all-databases --doc
 
   msrv:
     name: msrv
@@ -57,7 +142,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # Installs 1.100.0, the channel in rust-toolchain.toml and the minimum
+      # supported version declared in Cargo.toml. Do not float to stable here:
+      # a job named msrv that tests stable proves nothing.
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: msrv
@@ -67,5 +157,7 @@ jobs:
       - name: Check the declared minimum Rust version
         run: vjs .github/scripts/check-msrv.vts
 
-      - name: Verify MSRV compilation
-        run: cargo check --workspace --all-targets --all-features
+      - name: Verify MSRV tests and doctests
+        run: |
+          cargo test --workspace --locked --all-targets --all-features
+          cargo test --workspace --locked --doc --all-features

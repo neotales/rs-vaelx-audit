@@ -1,0 +1,48 @@
+// Emit the validated publish order as TSV: package name, manifest directory.
+// When RELEASE_CLASSIFY_FILE is set, classify a packaging/publish resolution error.
+import { readFileSync } from "node:fs";
+import process from "node:process";
+import { classify, workspaceMetadata } from "./lib/workspace-metadata.vts";
+
+try {
+  const ws = workspaceMetadata();
+  if (process.env.RELEASE_CLASSIFY_FILE) {
+    const output = readFileSync(process.env.RELEASE_CLASSIFY_FILE, "utf8");
+    const pkg = process.env.RELEASE_PACKAGE ?? "";
+    const status = Number(process.env.RELEASE_STATUS);
+    const classifiedOutput =
+      process.env.RELEASE_COMMAND === "package" &&
+      !output.includes("error: failed to prepare local package for uploading")
+        ? `error: failed to prepare local package for uploading\n${output}`
+        : output;
+    const [accepted] = classify(classifiedOutput, status, pkg, ws.versions);
+    const dependencies = [
+      ...output.matchAll(/no matching package named `([^`]+)` found/g),
+      ...output.matchAll(
+        /failed to select a version for the requirement `([^`=<>~^ ]+)\s*(?:[=<>~^]+)\s*([^`]+)`/g,
+      ),
+    ].map((match) => match[1]);
+    const verified = new Set(
+      readFileSync(process.env.RELEASE_VERIFIED_FILE ?? "", "utf8").split("\n"),
+    );
+    if (
+      !accepted ||
+      status === 0 ||
+      dependencies.length === 0 ||
+      dependencies.some((name) => !name || !verified.has(name))
+    ) {
+      process.exit(1);
+    }
+    console.log([...new Set(dependencies)].join("\n"));
+    process.exit(0);
+  }
+  if (process.env.TAG !== undefined && process.env.TAG !== `v${ws.version}`) {
+    throw new Error(`TAG must equal v${ws.version}`);
+  }
+  for (const pkg of ws.packages) {
+    console.log(`${pkg.name}\t${pkg.manifest_dir}`);
+  }
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}

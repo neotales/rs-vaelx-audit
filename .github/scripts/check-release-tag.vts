@@ -1,0 +1,19 @@
+// Verify that TAG matches all workspace crate versions and sibling dependency pins.
+import { appendFileSync } from "node:fs";
+import process from "node:process";
+import { workspaceMetadata } from "./lib/workspace-metadata.vts";
+
+try {
+  const ws = workspaceMetadata();
+  const tag = process.env.TAG;
+  if (!tag || tag !== `v${ws.version}`) {
+    throw new Error(`TAG must equal v${ws.version}`);
+  }
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `version=${ws.version}\n`);
+  }
+  console.log(ws.version);
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}
